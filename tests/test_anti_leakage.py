@@ -191,7 +191,7 @@ class TestAntiLeakage(unittest.TestCase):
             r1 = r0 + 3
             np.testing.assert_array_equal(X_base[r0:r1], X_mut[r0:r1])
             self.assertEqual(float(X_base[r0, -1]), 15.0)
-        # Sanity: base label array stays finite
+        # Sanity: check horizon column matches 15.0 (last col) and base label array stays finite
         self.assertTrue(np.isfinite(y_base).all())
 
     def test_direct_eval_origin_ignores_es_history(self) -> None:

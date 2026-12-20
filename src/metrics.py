@@ -1,4 +1,4 @@
-"""WRMSSE metric computation (M5 calendar primary & active-scale secondary) and safe ID parsing."""
+"""WRMSSE metric computation (M5 calendar primary, active-scale secondary, fast feval) and safe ID parsing."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -14,27 +14,23 @@ class WrmsseArtifacts:
     active_scale: np.ndarray  # float64, shape (S,)
     weights: np.ndarray  # float64, shape (S,)
     zero_weight_mask: np.ndarray  # bool, shape (S,)
-    row_weight: np.ndarray  # float32, shape (S,), normalized mean=1 on active SKUs
+    row_weight: np.ndarray  # float32, shape (S,), w / scale normalized mean=1 on active SKUs
+    row_weight_sqrt: np.ndarray  # float32, shape (S,), w / sqrt(scale) normalized mean=1 on active SKUs
 
 
 def _compute_m5_calendar_scale(dates: np.ndarray, y: np.ndarray) -> np.ndarray:
-    """Exact M5 naive 1-step MSE denominator on full calendar grid from first active sale day.
-
-    Uses exact closed-form gap accounting across missing calendar days without materializing
-    a giant dense calendar matrix.
-    """
+    """Exact M5 naive 1-step MSE denominator on full calendar grid from first active sale day."""
     n_skus, n_dates = y.shape
     if n_dates <= 1:
         return np.ones(n_skus, dtype=np.float64)
 
     cal_idx = (dates.astype("datetime64[D]") - dates[0].astype("datetime64[D]")).astype(np.int64)
     cal_end = int(cal_idx[-1])
-    gaps = np.diff(cal_idx)  # length n_dates - 1
+    gaps = np.diff(cal_idx)
 
     scale = np.ones(n_skus, dtype=np.float64)
     y64 = y.astype(np.float64)
 
-    # First active business-day index per SKU
     pos = y64 > 0.0
     has_pos = pos.any(axis=1)
     first_pos = np.argmax(pos, axis=1)
@@ -52,8 +48,6 @@ def _compute_m5_calendar_scale(dates: np.ndarray, y: np.ndarray) -> np.ndarray:
         gs = gaps[fp:]
         y_prev = ys[:-1]
         y_next = ys[1:]
-        # Consecutive calendar days -> (y_next - y_prev)^2
-        # Gap of >= 2 days -> drop to 0 (y_prev^2), flat zeros (0), rise from 0 (y_next^2)
         sq = np.where(gs == 1, (y_next - y_prev) ** 2, y_prev ** 2 + y_next ** 2)
         val = float(sq.sum() / n_cal_diffs)
         scale[s] = val if np.isfinite(val) and val > 0.0 else 1.0
@@ -77,6 +71,14 @@ def _compute_active_scale(y: np.ndarray) -> np.ndarray:
     return scale
 
 
+def _normalize_row_weights(raw_rw: np.ndarray) -> np.ndarray:
+    rw = np.where(np.isfinite(raw_rw), raw_rw, 0.0)
+    active = rw > 0.0
+    if active.any():
+        rw = rw / float(np.mean(rw[active]))
+    return rw.astype(np.float32)
+
+
 def build_wrmsse_artifacts(train_panel: PanelData) -> WrmsseArtifacts:
     """Compute profit-share weights and RMSSE denominators strictly on train_panel."""
     m5_scale = _compute_m5_calendar_scale(train_panel.dates, train_panel.y)
@@ -91,22 +93,16 @@ def build_wrmsse_artifacts(train_panel: PanelData) -> WrmsseArtifacts:
         weights = np.full(train_panel.n_skus, 1.0 / max(train_panel.n_skus, 1), dtype=np.float64)
 
     zero_weight_mask = weights <= 0.0
-
     raw_rw = np.where((weights > 0.0) & (m5_scale > 0.0), weights / m5_scale, 0.0)
-    raw_rw = np.where(np.isfinite(raw_rw), raw_rw, 0.0)
-    active = raw_rw > 0.0
-    if active.any():
-        norm_rw = raw_rw / float(np.mean(raw_rw[active]))
-    else:
-        norm_rw = raw_rw
-    row_weight = norm_rw.astype(np.float32)
+    raw_rw_sqrt = np.where((weights > 0.0) & (m5_scale > 0.0), weights / np.sqrt(m5_scale), 0.0)
 
     return WrmsseArtifacts(
         m5_scale=m5_scale,
         active_scale=active_scale,
         weights=weights,
         zero_weight_mask=zero_weight_mask,
-        row_weight=row_weight,
+        row_weight=_normalize_row_weights(raw_rw),
+        row_weight_sqrt=_normalize_row_weights(raw_rw_sqrt),
     )
 
 
@@ -119,6 +115,23 @@ def _wrmsse_from_arrays(
     mse = np.mean((y_true.astype(np.float64) - y_pred.astype(np.float64)) ** 2, axis=1)
     rmsse = np.sqrt(np.clip(mse / scale, 0.0, None))
     return float(np.sum(rmsse * weights))
+
+
+def fast_wrmsse_on_flat_eval(
+    y_true_flat: np.ndarray,
+    y_pred_flat: np.ndarray,
+    sku_local_idx: np.ndarray,
+    n_skus_act: int,
+    n_h: int,
+    m5_scale_act: np.ndarray,
+    weights_act: np.ndarray,
+) -> float:
+    """Exact O(N) M5 WRMSSE for custom LightGBM/XGBoost early-stopping callbacks."""
+    sq_err = (y_true_flat.astype(np.float64) - np.clip(y_pred_flat.astype(np.float64), 0.0, None)) ** 2
+    sum_sq = np.bincount(sku_local_idx, weights=sq_err, minlength=n_skus_act)
+    mse = sum_sq / max(float(n_h), 1.0)
+    rmsse = np.sqrt(np.clip(mse / m5_scale_act, 0.0, None))
+    return float(np.sum(rmsse * weights_act))
 
 
 def evaluate_calendar_predictions(

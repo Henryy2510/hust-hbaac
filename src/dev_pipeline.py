@@ -1,15 +1,21 @@
-"""Phase 3: DEV-only rolling CV, direct-OOF blend optimization, and protocol freeze.
+"""Phase 3 (v2, low-memory): DEV-only 3-fold 2-block multi-family direct pipeline.
+
+Runs each fold in an isolated subprocess with checkpointing in `work/cv_ckpt/` and
+sequential XGBoost -> free -> LightGBM dataset lifecycle to keep peak RSS low.
 
 IRON LAW: This entrypoint MUST ONLY read `work/dev_panel.npz` and MUST hard-assert
 max_date <= dev_end. It contains zero code paths touching the locked holdout split.
 """
 from __future__ import annotations
 
+import argparse
 import gc
 import hashlib
 import json
 import os
 import resource
+import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +30,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import xgboost as xgb
 from scipy.optimize import minimize
 
 from src.config import FORBIDDEN_COLUMNS, load_config, resolve_path
@@ -32,13 +39,21 @@ from src.features import (
     DIRECT_FEATURE_NAMES,
     build_direct_eval_from_origin,
     build_direct_training_matrix,
-    extract_origin_history_features,
+    extract_origin_history_and_dow,
 )
-from src.metrics import WrmsseArtifacts, build_wrmsse_artifacts, evaluate_calendar_predictions
+from src.metrics import (
+    WrmsseArtifacts,
+    build_wrmsse_artifacts,
+    evaluate_calendar_predictions,
+    fast_wrmsse_on_flat_eval,
+)
 from src.models import (
-    build_candidate_models,
-    direct_forecast_calendar,
+    LGBM2StageHurdle,
+    LGBMWrapper,
+    XGBWrapper,
+    direct_forecast_calendar_block,
     forecast_croston_sba,
+    forecast_ewma,
     forecast_moving_avg_28,
     forecast_seasonal_naive_7,
 )
@@ -51,64 +66,70 @@ def canonical_sha256(payload: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def optimize_direct_oof_blend(
-    model_names: list[str],
+def select_row_weights(art: WrmsseArtifacts, mode: str) -> np.ndarray:
+    if mode == "inv_sqrt_scale":
+        return art.row_weight_sqrt
+    if mode == "inv_scale":
+        return art.row_weight
+    raise ValueError(f"Unknown sample_weight_mode: {mode!r}")
+
+
+def optimize_block_slsqp(
+    cand_names: list[str],
     oof_preds: dict[str, list[np.ndarray]],
     fold_truths: list[np.ndarray],
     fold_artifacts: list[WrmsseArtifacts],
-) -> tuple[np.ndarray, float]:
-    """Optimize non-negative simplex weights minimizing mean M5 Calendar WRMSSE on direct OOF.
-
-    Direct multi-horizon ensembles are strictly linear, so the optimized OOF WRMSSE equals
-    the true ensemble WRMSSE with zero teacher-forcing or coupling discrepancy.
-    """
-    n_models = len(model_names)
+    day_slice: tuple[int, int],
+    prune_threshold: float = 0.02,
+) -> np.ndarray:
+    d0, d1 = int(day_slice[0]), int(day_slice[1])
+    n_cands = len(cand_names)
     n_folds = len(fold_truths)
 
     def obj(w: np.ndarray) -> float:
         w = np.clip(w, 0.0, None)
         s = w.sum()
-        w = w / s if s > 0 else np.full(n_models, 1.0 / n_models)
+        w = w / s if s > 0 else np.full(n_cands, 1.0 / n_cands)
         losses = []
         for f in range(n_folds):
-            blend = np.zeros_like(fold_truths[f], dtype=np.float64)
-            for name, weight in zip(model_names, w):
-                blend += float(weight) * oof_preds[name][f]
+            yt = fold_truths[f][:, d0:d1]
+            blend = np.zeros_like(yt, dtype=np.float64)
+            for name, weight in zip(cand_names, w):
+                blend += float(weight) * oof_preds[name][f][:, d0:d1]
             art = fold_artifacts[f]
-            mse = np.mean((fold_truths[f] - np.clip(blend, 0.0, None)) ** 2, axis=1)
+            mse = np.mean((yt - np.clip(blend, 0.0, None)) ** 2, axis=1)
             rmsse = np.sqrt(np.clip(mse / art.m5_scale, 0.0, None))
             losses.append(float(np.sum(rmsse * art.weights)))
         return float(np.mean(losses))
 
-    x0 = np.full(n_models, 1.0 / n_models, dtype=np.float64)
+    x0 = np.full(n_cands, 1.0 / n_cands, dtype=np.float64)
     res = minimize(
         obj,
         x0,
         method="SLSQP",
-        bounds=[(0.0, 1.0)] * n_models,
+        bounds=[(0.0, 1.0)] * n_cands,
         constraints=({"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)},),
-        options={"maxiter": 200, "ftol": 1e-8},
+        options={"maxiter": 250, "ftol": 1e-8},
     )
     w_opt = np.clip(res.x if res.success else x0, 0.0, None)
-    # Prune numerical noise weights < 0.02 so tiny spurious weights are never frozen.
-    w_opt = np.where(w_opt < 0.02, 0.0, w_opt)
+    w_opt = np.where(w_opt < prune_threshold, 0.0, w_opt)
     w_opt = w_opt / w_opt.sum() if w_opt.sum() > 0 else x0
-    return w_opt, obj(w_opt)
+    return w_opt
 
 
 def plot_cv_comparison(df_summary: pd.DataFrame, out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     plt.rcParams.update({"axes.grid": True, "grid.alpha": 0.3, "figure.facecolor": "white"})
     dfp = df_summary.sort_values("mean_m5_calendar_wrmsse", ascending=True)
-    fig, ax = plt.subplots(figsize=(10.5, 4.6), dpi=200)
+    fig, ax = plt.subplots(figsize=(10.8, 4.9), dpi=200)
     colors = [
-        "#2ca02c" if "ensemble" in m else ("#1f77b4" if m.startswith("direct_") else "#7f7f7f")
+        "#2ca02c" if "ensemble" in m else ("#7f7f7f" if m.startswith("baseline_") else "#1f77b4")
         for m in dfp["model"]
     ]
     bars = ax.barh(dfp["model"], dfp["mean_m5_calendar_wrmsse"], color=colors, alpha=0.9)
     ax.invert_yaxis()
     ax.set_xlabel("Mean 56-Day Direct Calendar M5-WRMSSE (lower is better)")
-    ax.set_title("DEV Rolling CV (2 x 56-Day Calendar Folds) — Direct Multi-Horizon, Zero Recursion")
+    ax.set_title("DEV 3-Fold Rolling CV (2-Block Multi-Family + VN Holidays + WRMSSE Early Stopping)")
     max_v = float(dfp["mean_m5_calendar_wrmsse"].max())
     for b, v in zip(bars, dfp["mean_m5_calendar_wrmsse"]):
         ax.text(v + max_v * 0.01, b.get_y() + b.get_height() / 2, f"{v:.4f}", va="center", fontsize=8.5)
@@ -118,183 +139,347 @@ def plot_cv_comparison(df_summary: pd.DataFrame, out_path: Path) -> None:
     plt.close(fig)
 
 
-def main() -> None:
-    t_start = time.perf_counter()
-    cfg = load_config()
+def run_single_fold(fold_name: str, cfg: dict[str, Any]) -> None:
+    t_fold = time.perf_counter()
+    folds = {str(f["name"]): f for f in cfg["split"]["dev_cv_folds"]}
+    if fold_name not in folds:
+        raise ValueError(f"Unknown fold {fold_name!r}; expected one of {list(folds)}")
+    fold = folds[fold_name]
+
     panel_dev = load_dev_panel(cfg)  # hard-asserts max_date <= dev_end
     dev_end = np.datetime64(cfg["split"]["dev_end"], "D")
-    assert panel_dev.dates.max() <= dev_end
+    val_start = np.datetime64(fold["val_start"], "D")
+    val_end = np.datetime64(fold["val_end"], "D")
+    assert panel_dev.dates.max() <= dev_end and val_end <= dev_end
 
+    print(f"\n=== [DEV CV {fold_name}] val={val_start}..{val_end} ===")
+    fold_train = panel_dev.mask_dates(panel_dev.dates < val_start)
+    cal_dates, y_val_cal, val_open_mask = build_calendar_target_matrix(panel_dev, val_start, val_end)
+    n_skus_total = panel_dev.n_skus
+    del panel_dev
+    gc.collect()
+
+    es_days = int(cfg["pipeline"]["early_stop_business_days"])
+    train_window = int(cfg["pipeline"]["train_window_business_days"])
+    history_keep = int(cfg["pipeline"]["history_keep"])
+    es_rounds = int(cfg["pipeline"]["early_stopping_rounds"])
+    sunday_closed = bool(cfg["pipeline"]["sunday_closed_rule"])
+    vn_hol_closed = bool(cfg["pipeline"]["vn_holiday_closed_rule"])
+    sw_mode = str(cfg["pipeline"]["sample_weight_mode"])
+    croston_alpha = float(cfg["pipeline"]["croston_alpha"])
+    ewma_alpha = float(cfg["pipeline"]["ewma_anchor_alpha"])
+    lo_q, hi_q = cfg["pipeline"]["outlier_quantiles"]
+    base_seed = int(cfg["pipeline"]["seed"])
+    blocks_cfg: dict[str, dict[str, Any]] = cfg["pipeline"]["blocks"]
+    candidates_cfg: list[dict[str, Any]] = cfg["models"]["candidates"]
+    ml_names = [c["name"] for c in candidates_cfg]
+    max_bin = int(cfg["models"]["shared_lgb_params"].get("max_bin", 127))
+    xgb_max_bin = int(cfg["models"]["shared_xgb_params"].get("max_bin", 63))
+
+    art_fold = build_wrmsse_artifacts(fold_train)
+    fold_records: list[dict[str, Any]] = []
+    saved_preds: dict[str, np.ndarray] = {}
+
+    b_preds = {
+        "baseline_seasonal_naive_7": forecast_seasonal_naive_7(
+            fold_train.y, cal_dates, art_fold.zero_weight_mask, sunday_closed, vn_hol_closed
+        ),
+        "baseline_moving_avg_28": forecast_moving_avg_28(
+            fold_train.y, cal_dates, art_fold.zero_weight_mask, sunday_closed, vn_hol_closed
+        ),
+        "baseline_ewma_015": forecast_ewma(
+            fold_train.y, cal_dates, art_fold.zero_weight_mask, ewma_alpha, sunday_closed, vn_hol_closed
+        ),
+        "baseline_croston_sba": forecast_croston_sba(
+            fold_train.y, cal_dates, art_fold.zero_weight_mask, croston_alpha, sunday_closed, vn_hol_closed
+        ),
+    }
+    for bname, bpred in b_preds.items():
+        m = evaluate_calendar_predictions(y_val_cal, bpred, art_fold)
+        fold_records.append({"fold": fold_name, "model": bname, **m})
+        if bname in ("baseline_moving_avg_28", "baseline_ewma_015"):
+            saved_preds[bname] = bpred.astype(np.float32)
+        print(
+            f"  {bname:28s} M5-WRMSSE={m['m5_calendar_wrmsse']:.4f} "
+            f"(d1-28={m['m5_wrmsse_d1_28']:.4f}, d29-56={m['m5_wrmsse_d29_56']:.4f})"
+        )
+
+    n_ft = fold_train.n_dates
+    es_split_idx = n_ft - es_days
+    fit_panel = fold_train.slice_dates(0, es_split_idx)
+    es_panel = fold_train.slice_dates(es_split_idx, n_ft)
+    del fold_train
+    gc.collect()
+
+    prep_fit = CausalPricePreprocessor(low_q=lo_q, high_q=hi_q).fit(fit_panel)
+    art_fit = build_wrmsse_artifacts(fit_panel)
+    rw_fit_all = select_row_weights(art_fit, sw_mode)
+    active_fit_mask = ~art_fit.zero_weight_mask
+    active_fit_idx = np.flatnonzero(active_fit_mask).astype(np.int32)
+    n_act = int(active_fit_idx.shape[0])
+
+    sku_global_to_local = np.full(n_skus_total, -1, dtype=np.int32)
+    sku_global_to_local[active_fit_idx] = np.arange(n_act, dtype=np.int32)
+    m5_scale_act = art_fit.m5_scale[active_fit_idx]
+    w_act = art_fit.weights[active_fit_idx]
+
+    proc_fit = prep_fit.transform(fit_panel)
+    proc_es = prep_fit.transform(
+        es_panel,
+        init_last_price=fit_panel.unit_price[:, -1],
+        init_last_cost=fit_panel.unit_cost[:, -1],
+    )
+    proc_all_fold = ProcessedPanel(
+        dates=np.concatenate([proc_fit.dates, proc_es.dates]),
+        skus=proc_fit.skus,
+        y=np.concatenate([proc_fit.y, proc_es.y], axis=1),
+        profit=np.concatenate([proc_fit.profit, proc_es.profit], axis=1),
+        unit_price=np.concatenate([proc_fit.unit_price, proc_es.unit_price], axis=1),
+        unit_cost=np.concatenate([proc_fit.unit_cost, proc_es.unit_cost], axis=1),
+        margin_pct=np.concatenate([proc_fit.margin_pct, proc_es.margin_pct], axis=1),
+    )
+    del proc_fit, proc_es, fit_panel, es_panel
+    gc.collect()
+
+    origin_hist, origin_dow_means = extract_origin_history_and_dow(proc_all_fold, history_keep=history_keep)
+    for mname in ml_names:
+        saved_preds[mname] = np.zeros((n_skus_total, 56), dtype=np.float32)
+    best_iters_fold: dict[str, dict[str, Any]] = {blk: {} for blk in blocks_cfg}
+
+    for blk_name, bcfg in blocks_cfg.items():
+        d0, d1 = int(bcfg["day_slice"][0]), int(bcfg["day_slice"][1])
+        leads = [int(h) for h in bcfg["leads"]]
+        stride = int(bcfg["stride"])
+        es_s0, es_s1 = int(bcfg["es_slice"][0]), int(bcfg["es_slice"][1])
+        n_h_es = es_s1 - es_s0
+        fit_start = max(max(leads), es_split_idx - train_window)
+
+        t_blk = time.perf_counter()
+        X_fit, y_fit, sku_fit = build_direct_training_matrix(
+            proc_all_fold, fit_start, es_split_idx, leads, stride, active_fit_mask, sku_chunk_size=1024
+        )
+        sw_fit = rw_fit_all[sku_fit]
+        X_es, y_es, sku_es = build_direct_eval_from_origin(
+            proc_all_fold, es_split_idx, n_ft, active_fit_mask, sku_chunk_size=1024, es_slice=(es_s0, es_s1)
+        )
+        sw_es = rw_fit_all[sku_es]
+        sku_es_local = sku_global_to_local[sku_es]
+        n_fit_r, n_es_r = X_fit.shape[0], X_es.shape[0]
+        pos_fit = y_fit > 0.0
+        pos_es = y_es > 0.0
+        print(
+            f"  [block={blk_name} d{d0+1}-d{d1}] fit={n_fit_r:,}, es={n_es_r:,}, "
+            f"pos={int(pos_fit.sum()):,}, build={time.perf_counter()-t_blk:.1f}s"
+        )
+
+        # ---- Phase A: XGBoost alone (build -> fit -> predict -> FREE before LightGBM) ----
+        for spec in candidates_cfg:
+            if spec["family"] != "xgb":
+                continue
+            dtrain_xgb = xgb.QuantileDMatrix(X_fit, label=y_fit, weight=sw_fit, max_bin=xgb_max_bin)
+            dval_xgb = xgb.QuantileDMatrix(X_es, label=y_es, weight=sw_es, ref=dtrain_xgb, max_bin=xgb_max_bin)
+
+            def _xgb_wrmsse_metric(preds: np.ndarray, dmat: xgb.DMatrix) -> tuple[str, float]:
+                return (
+                    "m5_wrmsse",
+                    fast_wrmsse_on_flat_eval(y_es, preds, sku_es_local, n_act, n_h_es, m5_scale_act, w_act),
+                )
+
+            params = dict(cfg["models"]["shared_xgb_params"])
+            params["objective"] = spec["objective"]
+            params["seed"] = base_seed + int(spec.get("seed_offset", 0))
+            if "tweedie_variance_power" in spec:
+                params["tweedie_variance_power"] = float(spec["tweedie_variance_power"])
+
+            t0 = time.perf_counter()
+            model_x = XGBWrapper(spec["name"], params).fit_dmatrix(
+                dtrain_xgb, dval=dval_xgb, custom_metric=_xgb_wrmsse_metric, early_stopping_rounds=es_rounds
+            )
+            pred_blk = direct_forecast_calendar_block(
+                model_x, origin_hist, origin_dow_means, cal_dates, (d0, d1), art_fold.zero_weight_mask, sunday_closed, vn_hol_closed
+            )
+            saved_preds[spec["name"]][:, d0:d1] = pred_blk
+            best_iters_fold[blk_name][spec["name"]] = model_x.best_iteration_
+            blk_w = evaluate_calendar_predictions(y_val_cal[:, d0:d1], pred_blk, art_fold)["m5_calendar_wrmsse"]
+            print(f"    {spec['name']:26s} blk_WRMSSE={blk_w:.4f} iter={model_x.best_iteration_:4d} ({time.perf_counter()-t0:.1f}s)")
+            del dtrain_xgb, dval_xgb, model_x
+            gc.collect()
+
+        # ---- Phase B: LightGBM datasets (immediately free raw float32 X_fit / X_es!) ----
+        lgb_ds_params = {"max_bin": max_bin, "feature_pre_filter": False}
+        dtrain_pos = lgb.Dataset(
+            X_fit[pos_fit], label=y_fit[pos_fit], weight=sw_fit[pos_fit], params=lgb_ds_params, free_raw_data=True
+        ).construct()
+        dval_pos = lgb.Dataset(
+            X_es[pos_es], label=y_es[pos_es], weight=sw_es[pos_es], reference=dtrain_pos, params=lgb_ds_params, free_raw_data=True
+        ).construct()
+        dtrain_lgb = lgb.Dataset(X_fit, label=y_fit, weight=sw_fit, params=lgb_ds_params, free_raw_data=True).construct()
+        dval_lgb = lgb.Dataset(X_es, label=y_es, weight=sw_es, reference=dtrain_lgb, params=lgb_ds_params, free_raw_data=True).construct()
+        del X_fit, X_es, sku_fit, sku_es
+        gc.collect()
+
+        def _lgb_wrmsse_feval(preds: np.ndarray, dataset: lgb.Dataset) -> tuple[str, float, bool]:
+            return (
+                "m5_wrmsse",
+                fast_wrmsse_on_flat_eval(y_es, preds, sku_es_local, n_act, n_h_es, m5_scale_act, w_act),
+                False,
+            )
+
+        for spec in candidates_cfg:
+            if spec["family"] != "lgb":
+                continue
+            params = dict(cfg["models"]["shared_lgb_params"])
+            params["objective"] = spec["objective"]
+            params["random_state"] = base_seed + int(spec.get("seed_offset", 0))
+            if "tweedie_variance_power" in spec:
+                params["tweedie_variance_power"] = float(spec["tweedie_variance_power"])
+            if spec.get("extra_trees"):
+                params["extra_trees"] = True
+
+            t0 = time.perf_counter()
+            model = LGBMWrapper(spec["name"], params).fit_dataset(
+                dtrain_lgb, dval=dval_lgb, feval=_lgb_wrmsse_feval, early_stopping_rounds=es_rounds
+            )
+            pred_blk = direct_forecast_calendar_block(
+                model, origin_hist, origin_dow_means, cal_dates, (d0, d1), art_fold.zero_weight_mask, sunday_closed, vn_hol_closed
+            )
+            saved_preds[spec["name"]][:, d0:d1] = pred_blk
+            best_iters_fold[blk_name][spec["name"]] = model.best_iteration_
+            blk_w = evaluate_calendar_predictions(y_val_cal[:, d0:d1], pred_blk, art_fold)["m5_calendar_wrmsse"]
+            print(f"    {spec['name']:26s} blk_WRMSSE={blk_w:.4f} iter={model.best_iteration_:4d} ({time.perf_counter()-t0:.1f}s)")
+            del model
+
+        for spec in candidates_cfg:
+            if spec["family"] != "hurdle":
+                continue
+            dtrain_lgb.set_label(pos_fit.astype(np.float32))
+            dval_lgb.set_label(pos_es.astype(np.float32))
+            t0 = time.perf_counter()
+            hurdle = LGBM2StageHurdle(
+                spec["name"], cfg["models"]["shared_lgb_params"], seed=base_seed + int(spec.get("seed_offset", 0))
+            ).fit_datasets(dtrain_lgb, dtrain_pos, dval_bin=dval_lgb, dval_pos=dval_pos, early_stopping_rounds=es_rounds)
+            pred_blk = direct_forecast_calendar_block(
+                hurdle, origin_hist, origin_dow_means, cal_dates, (d0, d1), art_fold.zero_weight_mask, sunday_closed, vn_hol_closed
+            )
+            saved_preds[spec["name"]][:, d0:d1] = pred_blk
+            best_iters_fold[blk_name][spec["name"]] = {
+                "clf": hurdle.clf_best_iter_,
+                "reg": hurdle.reg_best_iter_,
+            }
+            blk_w = evaluate_calendar_predictions(y_val_cal[:, d0:d1], pred_blk, art_fold)["m5_calendar_wrmsse"]
+            print(f"    {spec['name']:26s} blk_WRMSSE={blk_w:.4f} iter=({hurdle.clf_best_iter_},{hurdle.reg_best_iter_}) ({time.perf_counter()-t0:.1f}s)")
+            del hurdle
+
+        del dtrain_lgb, dval_lgb, dtrain_pos, dval_pos, y_fit, y_es, sw_fit, sw_es, pos_fit, pos_es, sku_es_local
+        gc.collect()
+
+    print(f"  -- Full 56-day ({int(val_open_mask.sum())} open days) --")
+    for name in ml_names:
+        m = evaluate_calendar_predictions(y_val_cal, saved_preds[name], art_fold)
+        fold_records.append({"fold": fold_name, "model": name, **m})
+        print(
+            f"  {name:28s} M5-WRMSSE={m['m5_calendar_wrmsse']:.4f} "
+            f"(d1-28={m['m5_wrmsse_d1_28']:.4f}, d29-56={m['m5_wrmsse_d29_56']:.4f})"
+        )
+
+    peak_rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    wall_sec = time.perf_counter() - t_fold
+
+    ckpt_dir = resolve_path(cfg["paths"]["work_dir"]) / "cv_ckpt"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        ckpt_dir / f"{fold_name}.npz",
+        y_val_cal=y_val_cal.astype(np.float32),
+        m5_scale=art_fold.m5_scale.astype(np.float64),
+        active_scale=art_fold.active_scale.astype(np.float64),
+        weights=art_fold.weights.astype(np.float64),
+        zero_weight_mask=art_fold.zero_weight_mask,
+        **{f"pred__{k}": v for k, v in saved_preds.items()},
+    )
+    meta = {
+        "fold": fold_name,
+        "records": fold_records,
+        "best_iters": best_iters_fold,
+        "peak_rss_mb": round(peak_rss_mb, 1),
+        "wall_sec": round(wall_sec, 1),
+    }
+    (ckpt_dir / f"{fold_name}.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    print(f"  [ckpt saved] {fold_name} wall={wall_sec:.1f}s, peak_rss={peak_rss_mb:.1f} MB")
+
+
+def aggregate_and_freeze(cfg: dict[str, Any], total_wall_sec: float) -> None:
+    ckpt_dir = resolve_path(cfg["paths"]["work_dir"]) / "cv_ckpt"
     tables_dir = resolve_path(cfg["paths"]["outputs_dir"]) / "tables"
     fig_dir = resolve_path(cfg["paths"]["outputs_dir"]) / "figures"
     tables_dir.mkdir(parents=True, exist_ok=True)
     fig_dir.mkdir(parents=True, exist_ok=True)
 
-    es_days = int(cfg["pipeline"]["early_stop_business_days"])
-    train_window = int(cfg["pipeline"]["train_window_business_days"])
-    direct_leads = [int(h) for h in cfg["pipeline"]["direct_train_leads"]]
-    direct_stride = int(cfg["pipeline"]["direct_train_stride"])
-    history_keep = int(cfg["pipeline"]["history_keep"])
-    es_rounds = int(cfg["pipeline"]["early_stopping_rounds"])
-    sunday_closed = bool(cfg["pipeline"]["sunday_closed_rule"])
-    croston_alpha = float(cfg["pipeline"]["croston_alpha"])
-    lo_q, hi_q = cfg["pipeline"]["outlier_quantiles"]
-    model_names = [spec["name"] for spec in cfg["models"]["candidates"]]
+    blocks_cfg: dict[str, dict[str, Any]] = cfg["pipeline"]["blocks"]
+    candidates_cfg: list[dict[str, Any]] = cfg["models"]["candidates"]
+    ml_names = [c["name"] for c in candidates_cfg]
+    anchor_names = ["baseline_moving_avg_28", "baseline_ewma_015"]
+    all_oof_names = ml_names + anchor_names
 
+    oof_preds: dict[str, list[np.ndarray]] = {m: [] for m in all_oof_names}
     fold_records: list[dict[str, Any]] = []
-    oof_preds: dict[str, list[np.ndarray]] = {m: [] for m in model_names}
     fold_truths: list[np.ndarray] = []
     fold_artifacts: list[WrmsseArtifacts] = []
-    fold_best_iters: dict[str, list[int]] = {m: [] for m in model_names}
+    fold_names: list[str] = []
+    best_iters_by_block: dict[str, dict[str, list[Any]]] = {
+        blk: {m: [] for m in ml_names} for blk in blocks_cfg
+    }
+    max_rss_mb = 0.0
 
     for fold in cfg["split"]["dev_cv_folds"]:
-        fname = fold["name"]
-        val_start = np.datetime64(fold["val_start"], "D")
-        val_end = np.datetime64(fold["val_end"], "D")
-        assert val_end <= dev_end, f"Fold {fname} extends past dev_end"
+        fname = str(fold["name"])
+        fold_names.append(fname)
+        meta = json.loads((ckpt_dir / f"{fname}.json").read_text(encoding="utf-8"))
+        fold_records.extend(meta["records"])
+        max_rss_mb = max(max_rss_mb, float(meta["peak_rss_mb"]))
+        for blk in blocks_cfg:
+            for m in ml_names:
+                best_iters_by_block[blk][m].append(meta["best_iters"][blk][m])
 
-        print(f"\n=== [DEV CV {fname}] val={val_start}..{val_end} ===")
-        train_mask = panel_dev.dates < val_start
-        fold_train = panel_dev.mask_dates(train_mask)
-        cal_dates, y_val_cal, val_open_mask = build_calendar_target_matrix(panel_dev, val_start, val_end)
-        assert cal_dates.shape[0] == int(cfg["split"]["horizon_days"])
-
-        art_fold = build_wrmsse_artifacts(fold_train)
-        fold_truths.append(y_val_cal.astype(np.float64))
-        fold_artifacts.append(art_fold)
-
-        # ---- Baselines ----
-        for bname, bpred in [
-            (
-                "baseline_seasonal_naive_7",
-                forecast_seasonal_naive_7(fold_train.y, cal_dates, art_fold.zero_weight_mask, sunday_closed),
-            ),
-            (
-                "baseline_moving_avg_28",
-                forecast_moving_avg_28(fold_train.y, cal_dates, art_fold.zero_weight_mask, sunday_closed),
-            ),
-            (
-                "baseline_croston_sba",
-                forecast_croston_sba(fold_train.y, cal_dates, art_fold.zero_weight_mask, croston_alpha, sunday_closed),
-            ),
-        ]:
-            m = evaluate_calendar_predictions(y_val_cal, bpred, art_fold)
-            fold_records.append({"fold": fname, "model": bname, "best_iteration": 0, **m})
-            print(
-                f"  {bname:28s} M5-WRMSSE={m['m5_calendar_wrmsse']:.4f} "
-                f"(d1-28={m['m5_wrmsse_d1_28']:.4f}, d29-56={m['m5_wrmsse_d29_56']:.4f})"
+        with np.load(ckpt_dir / f"{fname}.npz", allow_pickle=False) as z:
+            fold_truths.append(z["y_val_cal"].astype(np.float64))
+            zeros = np.zeros_like(z["m5_scale"], dtype=np.float32)
+            fold_artifacts.append(
+                WrmsseArtifacts(
+                    m5_scale=z["m5_scale"].astype(np.float64),
+                    active_scale=z["active_scale"].astype(np.float64),
+                    weights=z["weights"].astype(np.float64),
+                    zero_weight_mask=z["zero_weight_mask"].astype(bool),
+                    row_weight=zeros,
+                    row_weight_sqrt=zeros,
+                )
             )
+            for name in all_oof_names:
+                oof_preds[name].append(z[f"pred__{name}"].astype(np.float64))
 
-        # ---- Strict inner fit / early-stopping split inside fold_train ----
-        n_ft = fold_train.n_dates
-        es_split_idx = n_ft - es_days
-        fit_panel = fold_train.slice_dates(0, es_split_idx)
-        es_panel = fold_train.slice_dates(es_split_idx, n_ft)
+    w_ml_short = optimize_block_slsqp(ml_names, oof_preds, fold_truths, fold_artifacts, (0, 28))
+    w_ml_long = optimize_block_slsqp(ml_names, oof_preds, fold_truths, fold_artifacts, (28, 56))
+    w_anc_short = optimize_block_slsqp(all_oof_names, oof_preds, fold_truths, fold_artifacts, (0, 28))
+    w_anc_long = optimize_block_slsqp(all_oof_names, oof_preds, fold_truths, fold_artifacts, (28, 56))
 
-        # Fit price preprocessor & row weights ONLY on fit_panel (zero ES leakage!)
-        prep_fit = CausalPricePreprocessor(low_q=lo_q, high_q=hi_q).fit(fit_panel)
-        art_fit = build_wrmsse_artifacts(fit_panel)
-        active_fit_mask = ~art_fit.zero_weight_mask
-
-        proc_fit = prep_fit.transform(fit_panel)
-        proc_es = prep_fit.transform(
-            es_panel,
-            init_last_price=fit_panel.unit_price[:, -1],
-            init_last_cost=fit_panel.unit_cost[:, -1],
-        )
-        proc_all_fold = ProcessedPanel(
-            dates=np.concatenate([proc_fit.dates, proc_es.dates]),
-            skus=proc_fit.skus,
-            y=np.concatenate([proc_fit.y, proc_es.y], axis=1),
-            profit=np.concatenate([proc_fit.profit, proc_es.profit], axis=1),
-            unit_price=np.concatenate([proc_fit.unit_price, proc_es.unit_price], axis=1),
-            unit_cost=np.concatenate([proc_fit.unit_cost, proc_es.unit_cost], axis=1),
-            margin_pct=np.concatenate([proc_fit.margin_pct, proc_es.margin_pct], axis=1),
-        )
-        del proc_fit, proc_es
-
-        fit_start = max(max(direct_leads), es_split_idx - train_window)
-        t_build = time.perf_counter()
-        X_fit, y_fit, sku_fit = build_direct_training_matrix(
-            proc_all_fold,
-            fit_start,
-            es_split_idx,
-            leads=direct_leads,
-            stride=direct_stride,
-            active_sku_mask=active_fit_mask,
-            sku_chunk_size=1024,
-        )
-        sw_fit = art_fit.row_weight[sku_fit]
-        n_fit_rows, n_feat = X_fit.shape
-
-        X_es, y_es, sku_es = build_direct_eval_from_origin(
-            proc_all_fold,
-            es_split_idx,
-            n_ft,
-            active_sku_mask=active_fit_mask,
-            sku_chunk_size=1024,
-        )
-        sw_es = art_fit.row_weight[sku_es]
-        n_es_rows = X_es.shape[0]
-        print(
-            f"  fit rows={n_fit_rows:,}, es rows={n_es_rows:,}, features={n_feat}, "
-            f"open_val_days={int(val_open_mask.sum())}, matrix_sec={time.perf_counter() - t_build:.1f}s"
-        )
-
-        # Compact pre-binned Datasets; immediately free raw float32 arrays
-        dtrain = lgb.Dataset(X_fit, label=y_fit, weight=sw_fit, free_raw_data=True).construct()
-        dval = lgb.Dataset(X_es, label=y_es, weight=sw_es, reference=dtrain, free_raw_data=True).construct()
-        del X_fit, X_es, sku_fit, sku_es
-        gc.collect()
-
-        origin_hist = extract_origin_history_features(proc_all_fold, history_keep=history_keep)
-
-        trained: dict[str, Any] = {}
-        for wrapper in build_candidate_models(cfg):
-            t0 = time.perf_counter()
-            wrapper.fit_dataset(dtrain, dval=dval, early_stopping_rounds=es_rounds)
-            dt_fit = time.perf_counter() - t0
-            trained[wrapper.name] = wrapper
-            fold_best_iters[wrapper.name].append(wrapper.best_iteration_)
-
-            t0 = time.perf_counter()
-            pred_cal = direct_forecast_calendar(
-                trained,
-                [wrapper.name],
-                np.array([1.0]),
-                origin_hist,
-                cal_dates,
-                art_fold.zero_weight_mask,
-                sunday_closed=sunday_closed,
-            )
-            dt_pred = time.perf_counter() - t0
-            oof_preds[wrapper.name].append(pred_cal.astype(np.float64))
-
-            m = evaluate_calendar_predictions(y_val_cal, pred_cal, art_fold)
-            fold_records.append({"fold": fname, "model": wrapper.name, "best_iteration": wrapper.best_iteration_, **m})
+    ens_specs = [
+        ("ensemble_slsqp_2block_ml", ml_names, w_ml_short, w_ml_long),
+        ("ensemble_slsqp_2block_anchors", all_oof_names, w_anc_short, w_anc_long),
+    ]
+    print("\n[DEV 2-Block Blend Weights]")
+    for ename, cnames, ws, wl in ens_specs:
+        print(f"  {ename} SHORT:", {n: round(float(w), 4) for n, w in zip(cnames, ws) if w > 0})
+        print(f"  {ename} LONG :", {n: round(float(w), 4) for n, w in zip(cnames, wl) if w > 0})
+        for f_idx, fname in enumerate(fold_names):
+            yt = fold_truths[f_idx]
+            blend = np.zeros_like(yt, dtype=np.float64)
+            for n, w in zip(cnames, ws):
+                blend[:, :28] += float(w) * oof_preds[n][f_idx][:, :28]
+            for n, w in zip(cnames, wl):
+                blend[:, 28:56] += float(w) * oof_preds[n][f_idx][:, 28:56]
+            m = evaluate_calendar_predictions(yt, blend, fold_artifacts[f_idx])
+            fold_records.append({"fold": fname, "model": ename, **m})
             print(
-                f"  {wrapper.name:28s} M5-WRMSSE={m['m5_calendar_wrmsse']:.4f} "
-                f"(d1-28={m['m5_wrmsse_d1_28']:.4f}, d29-56={m['m5_wrmsse_d29_56']:.4f}) "
-                f"iter={wrapper.best_iteration_:4d} fit={dt_fit:.1f}s pred={dt_pred:.1f}s"
-            )
-
-        del trained, dtrain, dval, y_fit, y_es, sw_fit, sw_es, proc_all_fold, fit_panel, es_panel, fold_train, origin_hist
-        gc.collect()
-
-    # ---- Optimize SLSQP blend weights on Direct OOF predictions (exact linear ensemble) ----
-    w_opt, _ = optimize_direct_oof_blend(model_names, oof_preds, fold_truths, fold_artifacts)
-    w_eq = np.full(len(model_names), 1.0 / len(model_names), dtype=np.float64)
-    print("\n[DEV Blend] Direct-OOF SLSQP weights:", dict(zip(model_names, [round(float(x), 4) for x in w_opt])))
-
-    for ens_name, w_vec in [("ensemble_slsqp_direct", w_opt), ("ensemble_equal_direct", w_eq)]:
-        for f_idx, fold in enumerate(cfg["split"]["dev_cv_folds"]):
-            blend = np.zeros_like(fold_truths[f_idx], dtype=np.float64)
-            for name, weight in zip(model_names, w_vec):
-                blend += float(weight) * oof_preds[name][f_idx]
-            m = evaluate_calendar_predictions(fold_truths[f_idx], blend, fold_artifacts[f_idx])
-            fold_records.append({"fold": fold["name"], "model": ens_name, "best_iteration": 0, **m})
-            print(
-                f"  {ens_name:28s} [{fold['name']}] M5-WRMSSE={m['m5_calendar_wrmsse']:.4f} "
+                f"  {ename:30s} [{fname}] M5-WRMSSE={m['m5_calendar_wrmsse']:.4f} "
                 f"(d1-28={m['m5_wrmsse_d1_28']:.4f}, d29-56={m['m5_wrmsse_d29_56']:.4f})"
             )
 
@@ -315,27 +500,47 @@ def main() -> None:
         .sort_values("mean_m5_calendar_wrmsse", ascending=True)
         .reset_index(drop=True)
     )
+    f23 = (
+        df_folds[df_folds["fold"].isin(["fold2", "fold3"])]
+        .groupby("model", as_index=False)["m5_calendar_wrmsse"]
+        .mean()
+        .rename(columns={"m5_calendar_wrmsse": "mean_f23_m5_wrmsse"})
+    )
+    df_summary = df_summary.merge(f23, on="model", how="left")
     df_summary.to_csv(tables_dir / "cv_model_comparison.csv", index=False)
     plot_cv_comparison(df_summary, fig_dir / "dev_cv_comparison.png")
 
     champion_row = df_summary.iloc[0]
     champion_name = str(champion_row["model"])
-    if champion_name == "ensemble_slsqp_direct":
-        frozen_weights = {n: float(w) for n, w in zip(model_names, w_opt)}
-    elif champion_name == "ensemble_equal_direct":
-        frozen_weights = {n: float(w) for n, w in zip(model_names, w_eq)}
+    if champion_name == "ensemble_slsqp_2block_anchors":
+        bw_short = {n: float(w) for n, w in zip(all_oof_names, w_anc_short) if w > 0}
+        bw_long = {n: float(w) for n, w in zip(all_oof_names, w_anc_long) if w > 0}
+    elif champion_name == "ensemble_slsqp_2block_ml":
+        bw_short = {n: float(w) for n, w in zip(ml_names, w_ml_short) if w > 0}
+        bw_long = {n: float(w) for n, w in zip(ml_names, w_ml_long) if w > 0}
     else:
-        frozen_weights = {n: (1.0 if n == champion_name else 0.0) for n in model_names}
+        bw_short = {champion_name: 1.0}
+        bw_long = {champion_name: 1.0}
 
-    best_iters_frozen = {m: max(1, int(round(float(np.mean(fold_best_iters[m]))))) for m in model_names}
-    peak_rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
-    total_sec = time.perf_counter() - t_start
+    frozen_iters: dict[str, dict[str, Any]] = {}
+    for blk in blocks_cfg:
+        frozen_iters[blk] = {}
+        for m in ml_names:
+            vals = best_iters_by_block[blk][m]
+            if vals and isinstance(vals[0], dict):
+                frozen_iters[blk][m] = {
+                    "clf": max(1, int(round(float(np.mean([v["clf"] for v in vals]))))),
+                    "reg": max(1, int(round(float(np.mean([v["reg"] for v in vals]))))),
+                }
+            else:
+                frozen_iters[blk][m] = max(1, int(round(float(np.mean(vals)))))
 
+    lo_q, hi_q = cfg["pipeline"]["outlier_quantiles"]
     protocol: dict[str, Any] = {
-        "protocol_version": "1.0",
+        "protocol_version": "2.0",
         "frozen_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "seed": int(cfg["pipeline"]["seed"]),
-        "forecast_strategy": "direct_multi_horizon",
+        "forecast_strategy": "direct_2block_multi_family",
         "split": {
             "dev_end": cfg["split"]["dev_end"],
             "purge_days": int(cfg["split"]["purge_days"]),
@@ -346,32 +551,38 @@ def main() -> None:
         },
         "feature_columns": list(DIRECT_FEATURE_NAMES),
         "forbidden_feature_columns": sorted(FORBIDDEN_COLUMNS),
-        "sunday_closed_rule": sunday_closed,
-        "train_window_business_days": train_window,
-        "direct_train_leads": direct_leads,
-        "direct_train_stride": direct_stride,
-        "history_keep": history_keep,
+        "sunday_closed_rule": bool(cfg["pipeline"]["sunday_closed_rule"]),
+        "vn_holiday_closed_rule": bool(cfg["pipeline"]["vn_holiday_closed_rule"]),
+        "sample_weight_mode": str(cfg["pipeline"]["sample_weight_mode"]),
+        "train_window_business_days": int(cfg["pipeline"]["train_window_business_days"]),
+        "history_keep": int(cfg["pipeline"]["history_keep"]),
+        "ewma_anchor_alpha": float(cfg["pipeline"]["ewma_anchor_alpha"]),
         "outlier_quantiles": [float(lo_q), float(hi_q)],
-        "candidate_models": model_names,
+        "blocks": blocks_cfg,
+        "candidate_models": candidates_cfg,
         "shared_lgb_params": cfg["models"]["shared_lgb_params"],
-        "best_iterations": best_iters_frozen,
+        "shared_xgb_params": cfg["models"]["shared_xgb_params"],
+        "best_iterations_by_block": frozen_iters,
         "champion_model": champion_name,
-        "champion_selection_metric": "DEV mean 56-day Direct Multi-Horizon M5 Calendar WRMSSE",
-        "blend_weights": frozen_weights,
+        "champion_selection_metric": "DEV 3-fold mean 56-day M5 Calendar WRMSSE (2-block direct)",
+        "blend_weights_short": bw_short,
+        "blend_weights_long": bw_long,
         "dev_cv_summary": {
-            "champion_mean_m5_wrmsse": float(champion_row["mean_m5_calendar_wrmsse"]),
+            "champion_3fold_mean_m5_wrmsse": float(champion_row["mean_m5_calendar_wrmsse"]),
+            "champion_f23_mean_m5_wrmsse": float(champion_row["mean_f23_m5_wrmsse"]),
             "champion_d1_28_wrmsse": float(champion_row["mean_m5_wrmsse_d1_28"]),
             "champion_d29_56_wrmsse": float(champion_row["mean_m5_wrmsse_d29_56"]),
             "best_baseline_name": str(
                 df_summary[df_summary["model"].str.startswith("baseline_")].iloc[0]["model"]
             ),
-            "best_baseline_mean_m5_wrmsse": float(
+            "best_baseline_3fold_mean_m5_wrmsse": float(
                 df_summary[df_summary["model"].str.startswith("baseline_")].iloc[0]["mean_m5_calendar_wrmsse"]
             ),
+            "v1_comparable_champion_f23_m5_wrmsse": 0.508144,
         },
         "runtime": {
-            "wall_sec": round(total_sec, 1),
-            "peak_rss_mb": round(peak_rss_mb, 1),
+            "wall_sec": round(total_wall_sec, 1),
+            "max_fold_peak_rss_mb": round(max_rss_mb, 1),
         },
     }
     protocol["protocol_sha256"] = canonical_sha256(protocol)
@@ -379,10 +590,35 @@ def main() -> None:
     proto_path = resolve_path(cfg["paths"]["frozen_protocol"])
     proto_path.write_text(json.dumps(protocol, indent=2), encoding="utf-8")
 
-    print("\n=== DEV CV Summary ===")
+    print("\n=== DEV 3-Fold CV Summary ===")
     print(df_summary.to_string(index=False))
-    print(f"\n[Freeze] Saved {proto_path} (sha256={protocol['protocol_sha256'][:16]}...)")
-    print(f"[Runtime] wall={total_sec:.1f}s, peak_rss={peak_rss_mb:.1f} MB")
+    print(f"\n[Freeze v2] Saved {proto_path} (sha256={protocol['protocol_sha256'][:16]}...)")
+    print(f"[Runtime] wall={total_wall_sec:.1f}s, max_fold_peak_rss={max_rss_mb:.1f} MB")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--single-fold", type=str, default=None)
+    parser.add_argument("--force", action="store_true")
+    args = parser.parse_args()
+
+    cfg = load_config()
+    if args.single_fold is not None:
+        run_single_fold(args.single_fold, cfg)
+        return
+
+    t0 = time.perf_counter()
+    ckpt_dir = resolve_path(cfg["paths"]["work_dir"]) / "cv_ckpt"
+    for fold in cfg["split"]["dev_cv_folds"]:
+        fname = str(fold["name"])
+        if not args.force and (ckpt_dir / f"{fname}.npz").exists() and (ckpt_dir / f"{fname}.json").exists():
+            print(f"[Skip] Using existing checkpoint for {fname}")
+            continue
+        subprocess.run(
+            [sys.executable, "-u", "-m", "src.dev_pipeline", "--single-fold", fname],
+            check=True,
+        )
+    aggregate_and_freeze(cfg, time.perf_counter() - t0)
 
 
 if __name__ == "__main__":

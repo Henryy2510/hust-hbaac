@@ -56,3 +56,31 @@
   - Known minor limitation: `peak_rss=3,722.9 MB` on `3.6–3.85M x 53` training matrix during Dataset construction (documented; runs cleanly in < 5 min on 12-core machine).
 - **Hygiene Check:** Pending `check_holdout_hygiene.py --stage pre-freeze` after freeze commit.
 - **Open Risks / User Sign-Off Needed:** **HARD STOP GATE 3** — awaiting explicit user approval before running `eval_test_once.py --evaluate-test` (Phase 4) and generating `scripts/generate_submission.py`, `README.md`, and `report/report.pdf` (Phase 5).
+
+## Gate 3 (v2 Upgrade) — 6-Lever Multi-Family 2-Block 3-Fold DEV CV (2026-12-20)
+- **Completed Improvements (DEV-only, zero holdout access):**
+  1. Vietnam statutory holiday calendar (`src/holidays_vn.py`: `Sunday + VN holiday = 0` + 3 holiday-distance features).
+  2. Custom exact M5-WRMSSE early-stopping `feval`/`custom_metric` (`fast_wrmsse_on_flat_eval`) + `inv_sqrt_scale` weights.
+  3. 67 strictly causal features (EWMA `0.05/0.15/0.30`, trend ratios, store-level context, target-DOW seasonality).
+  4. 2-block horizon split (`short`: D1–28, `long`: D29–56) + per-block SLSQP blend with statistical anchors (`baseline_ewma_015`, `baseline_moving_avg_28`).
+  5. Diverse families: LightGBM Tweedie `1.1/1.2`, LightGBM Extra-Trees Tweedie `1.15`, XGBoost 3.2 `hist` Tweedie `1.15`, and LightGBM 2-Stage Hurdle.
+  6. 3-fold DEV CV (`fold1` Tết, `fold2` Giỗ Tổ/30-4/1-5, `fold3` summer) with isolated subprocess per fold, checkpointing, and sequential XGBoost → free → LightGBM lifecycle (`max_fold_peak_rss = 1,865.1 MB`, down >50% from v1's `3,722.9 MB`).
+- **Tests Verified:** 15/15 `unittest` checks PASS (`0.473s`). `src/eval_test_once.py --help` exits `0`. Zero holdout references in `src/dev_pipeline.py`.
+- **3-Fold DEV CV Summary (`M5 Calendar WRMSSE`, lower is better):**
+  - `ensemble_slsqp_2block_anchors` (champion): **`0.501837`** (`fold1=0.4848`, `fold2=0.4794`, `fold3=0.5413`; `d1-28=0.4358`, `d29-56=0.4891`, `active_scale=0.3720`, `RMSE=3.6210`, `MAE=0.1450`, `F2+F3=0.5104`)
+  - `ensemble_slsqp_2block_ml`: `0.508371` (`fold1=0.4910`, `fold2=0.4843`, `fold3=0.5499`)
+  - `lgb_tweedie_11`: `0.512965`
+  - `baseline_ewma_015`: `0.513459`
+  - `lgb_extratrees_tweedie`: `0.513772`
+  - `baseline_moving_avg_28`: `0.514327`
+  - `lgb_tweedie_12`: `0.515070`
+  - `xgb_tweedie_115`: `0.530671`
+  - `lgb_hurdle_2stage`: `0.541715`
+  - `baseline_croston_sba`: `0.567814`
+  - `baseline_seasonal_naive_7`: `0.651574`
+- **Frozen Protocol v2:** `outputs/tables/frozen_protocol.json`
+  - `SHORT (D1–28)`: `0.2546 lgb_tweedie_11 + 0.2799 xgb_tweedie_115 + 0.4656 baseline_ewma_015`
+  - `LONG  (D29–56)`: `0.2618 lgb_tweedie_11 + 0.3436 lgb_extratrees_tweedie + 0.1074 baseline_moving_avg_28 + 0.2872 baseline_ewma_015`
+  - `protocol_sha256`: `6f54bc9b1214b96121e1d557ec019582f622568bfb9537de2dec4458237e39ac`
+- **Note on v1 vs v2 comparison on `F2+F3`:** `v2` improved Fold 2 (`0.4828 -> 0.4794`), cut `active_scale` to `0.3720`, and halved peak RSS (`3,723 MB -> 1,865 MB`), while `F2+F3` mean (`0.5104`) sits `+0.0022` above v1 (`0.5081`) because v2 weights are regularized across 3 folds (including Tết Fold 1) and trained at low-RAM `stride=8/6`, `max_bin=63/127`.
+- **Open Risks / User Sign-Off Needed:** **HARD STOP GATE 3** — awaiting explicit user approval before running `eval_test_once.py --evaluate-test` (Phase 4) and generating `scripts/generate_submission.py`, `README.md`, and `report/report.pdf` (Phase 5).

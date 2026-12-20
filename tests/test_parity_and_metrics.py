@@ -1,18 +1,23 @@
-"""Unit tests for NumPy-vs-Pandas feature parity, WRMSSE math, and safe submission ID parsing."""
+"""Unit tests for NumPy-vs-Pandas parity (v2 features), WRMSSE math, VN holidays, and model wrappers."""
 from __future__ import annotations
 
 import unittest
 
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
+import xgboost as xgb
 
 from src.data import PanelData
 from src.features import FEATURE_NAMES, build_feature_tensor, build_training_matrix
+from src.holidays_vn import is_closed_calendar_day
 from src.metrics import (
     build_wrmsse_artifacts,
     evaluate_calendar_predictions,
+    fast_wrmsse_on_flat_eval,
     parse_submission_id,
 )
+from src.models import LGBM2StageHurdle, XGBWrapper
 from src.preprocess import CausalPricePreprocessor
 
 
@@ -35,7 +40,9 @@ class TestParityAndMetrics(unittest.TestCase):
         feats = build_feature_tensor(proc)
         feat_idx = {name: i for i, name in enumerate(FEATURE_NAMES)}
 
-        # Independent Pandas reference for each SKU at test indices
+        store_s = pd.Series(proc.y.sum(axis=0, dtype=np.float64)).shift(1)
+        ref_store_r7 = store_s.rolling(7, min_periods=1).mean().fillna(0.0)
+
         test_t = [1, 10, 56, 85, 365, 419]
         for s in range(n_skus):
             df = pd.DataFrame(
@@ -46,7 +53,7 @@ class TestParityAndMetrics(unittest.TestCase):
                 }
             )
             s1 = df["y"].shift(1)
-            ref_lag1 = df["y"].shift(1).fillna(0.0)
+            ref_lag1 = s1.fillna(0.0)
             ref_lag7 = df["y"].shift(7).fillna(0.0)
             ref_lag28 = df["y"].shift(28).fillna(0.0)
             ref_lag364 = df["y"].shift(364).fillna(0.0)
@@ -61,7 +68,12 @@ class TestParityAndMetrics(unittest.TestCase):
             ref_p_rmean28 = df["p"].shift(1).rolling(28, min_periods=1).mean().fillna(0.0)
             ref_m_rmean28 = df["m"].shift(1).rolling(28, min_periods=1).mean().fillna(0.0)
 
-            # Causal recency & expanding stats
+            # Causal EWMA (seeded with 0.0 at t=0 matching _compute_causal_ewma)
+            ref_ewma = np.zeros(n_days, dtype=np.float64)
+            for tt in range(1, n_days):
+                ref_ewma[tt] = 0.15 * float(proc.y[s, tt - 1]) + 0.85 * ref_ewma[tt - 1]
+            ref_trend = np.clip(ref_rmean7 / (ref_rmean28 + 1e-3), 0.0, 20.0)
+
             idx = pd.Series(np.arange(n_days, dtype=np.float64))
             sale = df["y"] > 0
             last_sale_idx = idx.where(sale).ffill().shift(1)
@@ -88,14 +100,13 @@ class TestParityAndMetrics(unittest.TestCase):
                 self.assertAlmostEqual(float(feats[s, t, feat_idx["last_nonzero_qty"]]), float(ref_last_nz.iloc[t]), places=4)
                 self.assertAlmostEqual(float(feats[s, t, feat_idx["exp_y_mean"]]), float(ref_exp_mean.iloc[t]), places=4)
                 self.assertAlmostEqual(float(feats[s, t, feat_idx["exp_active_ratio"]]), float(ref_exp_act.iloc[t]), places=4)
+                self.assertAlmostEqual(float(feats[s, t, feat_idx["ewma_015"]]), float(ref_ewma[t]), places=4)
+                self.assertAlmostEqual(float(feats[s, t, feat_idx["trend_7_28"]]), float(ref_trend.iloc[t]), places=3)
+                self.assertAlmostEqual(float(feats[s, t, feat_idx["store_rmean_7"]]), float(ref_store_r7.iloc[t]), places=3)
 
     def test_wrmsse_exact_hand_calculation(self) -> None:
-        # 3 SKUs over 4 consecutive calendar days
         dates = pd.date_range("2025-01-01", periods=4, freq="D").to_numpy(dtype="datetime64[D]")
         skus = np.array(["S1", "S2", "S3"], dtype=str)
-        # S1: leading zero trimmed -> [2, 4, 2] -> diffs [2, -2] -> scale = (4+4)/2 = 4.0
-        # S2: [1, 1, 4, 4] -> diffs [0, 3, 0] -> scale = (0+9+0)/3 = 3.0
-        # S3: negative profit -> weight = 0
         y = np.array(
             [
                 [0.0, 2.0, 4.0, 2.0],
@@ -106,9 +117,9 @@ class TestParityAndMetrics(unittest.TestCase):
         )
         profit = np.array(
             [
-                [0.0, 0.0, 0.0, 30.0],  # sum = 30 -> w = 0.75
-                [0.0, 0.0, 0.0, 10.0],  # sum = 10 -> w = 0.25
-                [0.0, 0.0, 0.0, -5.0],  # clipped to 0 -> w = 0.0
+                [0.0, 0.0, 0.0, 30.0],
+                [0.0, 0.0, 0.0, 10.0],
+                [0.0, 0.0, 0.0, -5.0],
             ],
             dtype=np.float32,
         )
@@ -119,15 +130,75 @@ class TestParityAndMetrics(unittest.TestCase):
         np.testing.assert_allclose(art.m5_scale[:2], [4.0, 3.0], atol=1e-6)
         self.assertTrue(bool(art.zero_weight_mask[2]))
 
-        # Predictions over 2 days:
-        # S1 error = [2, 2] -> MSE = 4.0 -> RMSSE = sqrt(4/4) = 1.0
-        # S2 error = [0, sqrt(12)] -> MSE = 6.0 -> RMSSE = sqrt(6/3) = sqrt(2)
-        # S3 huge error -> must contribute 0!
         y_true = np.array([[0.0, 0.0], [0.0, 0.0], [0.0, 0.0]], dtype=np.float32)
         y_pred = np.array([[2.0, 2.0], [0.0, np.sqrt(12.0)], [999.0, 999.0]], dtype=np.float32)
         res = evaluate_calendar_predictions(y_true, y_pred, art)
         expected = 0.75 * 1.0 + 0.25 * np.sqrt(2.0)
         self.assertAlmostEqual(res["m5_calendar_wrmsse"], expected, places=5)
+
+    def test_fast_wrmsse_eval_matches_reference(self) -> None:
+        rng = np.random.default_rng(9)
+        dates = pd.date_range("2025-01-01", periods=10, freq="D").to_numpy(dtype="datetime64[D]")
+        skus = np.array([f"S{i}" for i in range(5)], dtype=str)
+        y = rng.integers(0, 6, size=(5, 10)).astype(np.float32)
+        profit = np.full((5, 10), 10.0, dtype=np.float32)
+        panel = PanelData(dates=dates, skus=skus, y=y, profit=profit, unit_price=y + 1, unit_cost=y)
+        art = build_wrmsse_artifacts(panel)
+
+        yt = rng.integers(0, 6, size=(5, 4)).astype(np.float32)
+        yp = rng.uniform(0.0, 5.0, size=(5, 4)).astype(np.float32)
+        ref = evaluate_calendar_predictions(yt, yp, art)["m5_calendar_wrmsse"]
+
+        sku_flat = np.repeat(np.arange(5, dtype=np.int32), 4)
+        fast = fast_wrmsse_on_flat_eval(
+            yt.reshape(-1), yp.reshape(-1), sku_flat, 5, 4, art.m5_scale, art.weights
+        )
+        self.assertAlmostEqual(fast, ref, places=6)
+
+    def test_vn_holiday_calendar_closed_days(self) -> None:
+        closed_samples = ["2025-01-01", "2025-01-29", "2025-04-07", "2025-04-30", "2025-05-01", "2025-09-02", "2025-06-08"]
+        open_samples = ["2025-06-10", "2025-06-11", "2025-08-15", "2025-09-03"]
+        self.assertTrue(bool(is_closed_calendar_day(closed_samples).all()))
+        self.assertFalse(bool(is_closed_calendar_day(open_samples).any()))
+
+    def test_hurdle_and_xgb_wrappers_smoke(self) -> None:
+        rng = np.random.default_rng(17)
+        X_tr = rng.standard_normal((300, 12)).astype(np.float32)
+        y_tr = np.where(rng.random(300) < 0.3, rng.uniform(1.0, 8.0, 300), 0.0).astype(np.float32)
+        w_tr = np.ones(300, dtype=np.float32)
+        X_val = rng.standard_normal((100, 12)).astype(np.float32)
+        y_val = np.where(rng.random(100) < 0.3, rng.uniform(1.0, 8.0, 100), 0.0).astype(np.float32)
+        w_val = np.ones(100, dtype=np.float32)
+
+        # Hurdle 2-stage
+        pos_tr = y_tr > 0
+        pos_val = y_val > 0
+        dtr_b = lgb.Dataset(X_tr, label=pos_tr.astype(np.float32), weight=w_tr, params={"feature_pre_filter": False}, free_raw_data=True).construct()
+        dva_b = lgb.Dataset(X_val, label=pos_val.astype(np.float32), weight=w_val, reference=dtr_b, params={"feature_pre_filter": False}, free_raw_data=True).construct()
+        dtr_p = lgb.Dataset(X_tr[pos_tr], label=y_tr[pos_tr], weight=w_tr[pos_tr], params={"feature_pre_filter": False}, free_raw_data=True).construct()
+        dva_p = lgb.Dataset(X_val[pos_val], label=y_val[pos_val], weight=w_val[pos_val], reference=dtr_p, params={"feature_pre_filter": False}, free_raw_data=True).construct()
+        hurdle = LGBM2StageHurdle("hurdle", {"n_estimators": 20, "learning_rate": 0.1, "num_leaves": 7, "min_child_samples": 5, "verbosity": -1}, seed=1)
+        hurdle.fit_datasets(dtr_b, dtr_p, dval_bin=dva_b, dval_pos=dva_p, early_stopping_rounds=5)
+        ph = hurdle.predict(X_val)
+        self.assertEqual(ph.shape, (100,))
+        self.assertTrue(np.isfinite(ph).all() and (ph >= 0.0).all())
+
+        # XGBoost hist Tweedie with custom metric
+        dtr_x = xgb.QuantileDMatrix(X_tr, label=y_tr, weight=w_tr, max_bin=64)
+        dva_x = xgb.QuantileDMatrix(X_val, label=y_val, weight=w_val, ref=dtr_x, max_bin=64)
+
+        def _cm(preds: np.ndarray, dmat: xgb.DMatrix) -> tuple[str, float]:
+            lbl = dmat.get_label()
+            return "mse_custom", float(np.mean((lbl - np.clip(preds, 0.0, None)) ** 2))
+
+        xgbm = XGBWrapper(
+            "xgb",
+            {"n_estimators": 20, "learning_rate": 0.1, "max_depth": 4, "max_bin": 64, "tree_method": "hist", "objective": "reg:tweedie", "tweedie_variance_power": 1.15, "verbosity": 0},
+        )
+        xgbm.fit_dmatrix(dtr_x, dval=dva_x, custom_metric=_cm, early_stopping_rounds=5)
+        px = xgbm.predict(X_val)
+        self.assertEqual(px.shape, (100,))
+        self.assertTrue(np.isfinite(px).all() and (px >= 0.0).all())
 
     def test_chunked_training_matrix_matches_batch_tensor(self) -> None:
         rng = np.random.default_rng(77)

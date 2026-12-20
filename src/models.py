@@ -1,17 +1,18 @@
-"""Baseline forecasters, LightGBM Dataset-reusing wrapper, and 56-day calendar recursive forecaster."""
+"""Diverse model families (LGBM Tweedie, ExtraTrees, 2-Stage Hurdle, XGBoost), M5-WRMSSE feval, and VN-holiday-aware anchors."""
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+import xgboost as xgb
 
-from src.features import RecursiveFeatureState
+from src.features import CALENDAR_FEATURES, EXP_Y_MEAN_COL_IDX, _calendar_matrix
+from src.holidays_vn import is_closed_calendar_day
 
 
 def _to_lgb_train_params(sklearn_params: dict[str, Any]) -> tuple[dict[str, Any], int]:
-    """Translate sklearn-style LightGBM params to native `lgb.train` params + num_boost_round."""
     p = dict(sklearn_params)
     num_boost_round = int(p.pop("n_estimators", 1000))
     rename = {
@@ -28,18 +29,16 @@ def _to_lgb_train_params(sklearn_params: dict[str, Any]) -> tuple[dict[str, Any]
     for k, v in p.items():
         out[rename.get(k, k)] = v
     if out.get("num_threads") == -1:
-        out["num_threads"] = 0  # LightGBM native: 0 uses all threads
+        out["num_threads"] = 0
     return out, num_boost_round
 
 
 class LGBMWrapper:
-    """Memory-safe LightGBM wrapper using native `lgb.train` on pre-constructed `lgb.Dataset`."""
+    """Native `lgb.train` wrapper with optional exact M5-WRMSSE early stopping."""
 
-    def __init__(self, name: str, params: dict[str, Any], log_target: bool = False) -> None:
+    def __init__(self, name: str, params: dict[str, Any]) -> None:
         self.name = name
-        self.raw_params = dict(params)
         self.lgb_params, self.num_boost_round = _to_lgb_train_params(params)
-        self.log_target = bool(log_target)
         self.booster: lgb.Booster | None = None
         self.best_iteration_: int = self.num_boost_round
 
@@ -47,17 +46,24 @@ class LGBMWrapper:
         self,
         dtrain: lgb.Dataset,
         dval: lgb.Dataset | None = None,
-        early_stopping_rounds: int = 80,
+        feval: Callable[[np.ndarray, lgb.Dataset], tuple[str, float, bool]] | None = None,
+        early_stopping_rounds: int = 60,
     ) -> "LGBMWrapper":
+        params = dict(self.lgb_params)
         kwargs: dict[str, Any] = {
-            "params": self.lgb_params,
+            "params": params,
             "train_set": dtrain,
             "num_boost_round": self.num_boost_round,
         }
         if dval is not None:
             kwargs["valid_sets"] = [dval]
             kwargs["valid_names"] = ["val"]
-            kwargs["callbacks"] = [lgb.early_stopping(early_stopping_rounds, verbose=False)]
+            if feval is not None:
+                params["metric"] = "None"
+                kwargs["feval"] = feval
+            kwargs["callbacks"] = [
+                lgb.early_stopping(early_stopping_rounds, first_metric_only=True, verbose=False)
+            ]
 
         self.booster = lgb.train(**kwargs)
         bi = int(self.booster.best_iteration or 0)
@@ -66,33 +72,131 @@ class LGBMWrapper:
 
     def predict(self, X: np.ndarray) -> np.ndarray:
         if self.booster is None:
-            raise RuntimeError(f"Model {self.name} must be fitted before calling predict().")
+            raise RuntimeError(f"Model {self.name} must be fitted before predict().")
         p = self.booster.predict(X, num_iteration=self.best_iteration_)
-        if self.log_target:
-            p = np.expm1(np.clip(p, -20.0, 20.0))
         return np.clip(np.asarray(p, dtype=np.float32), 0.0, None)
 
 
-def build_candidate_models(
-    cfg: dict[str, Any],
-    best_iterations: dict[str, int] | None = None,
-) -> list[LGBMWrapper]:
-    shared = dict(cfg["models"]["shared_lgb_params"])
-    base_seed = int(cfg["pipeline"]["seed"])
-    out: list[LGBMWrapper] = []
-    for spec in cfg["models"]["candidates"]:
-        name = spec["name"]
-        params = dict(shared)
-        params["objective"] = spec["objective"]
-        params["random_state"] = base_seed + int(spec.get("seed_offset", 0))
-        if "tweedie_variance_power" in spec:
-            params["tweedie_variance_power"] = float(spec["tweedie_variance_power"])
-        if "alpha" in spec:
-            params["alpha"] = float(spec["alpha"])
-        if best_iterations is not None and name in best_iterations and best_iterations[name] > 0:
-            params["n_estimators"] = int(best_iterations[name])
-        out.append(LGBMWrapper(name=name, params=params, log_target=bool(spec.get("log_target", False))))
-    return out
+class LGBM2StageHurdle:
+    """Two-stage Hurdle forecaster: P(y > 0 | X) * E[y | y > 0, X]."""
+
+    def __init__(self, name: str, shared_lgb_params: dict[str, Any], seed: int) -> None:
+        self.name = name
+        base_clf = dict(shared_lgb_params)
+        base_clf["objective"] = "binary"
+        base_clf["metric"] = "binary_logloss"
+        base_clf["random_state"] = seed
+        self.clf_params, self.clf_rounds = _to_lgb_train_params(base_clf)
+
+        base_reg = dict(shared_lgb_params)
+        base_reg["objective"] = "regression"
+        base_reg["metric"] = "rmse"
+        base_reg["random_state"] = seed + 100
+        self.reg_params, self.reg_rounds = _to_lgb_train_params(base_reg)
+
+        self.clf_booster: lgb.Booster | None = None
+        self.reg_booster: lgb.Booster | None = None
+        self.clf_best_iter_: int = self.clf_rounds
+        self.reg_best_iter_: int = self.reg_rounds
+
+    def fit_datasets(
+        self,
+        dtrain_bin: lgb.Dataset,
+        dtrain_pos: lgb.Dataset,
+        dval_bin: lgb.Dataset | None = None,
+        dval_pos: lgb.Dataset | None = None,
+        early_stopping_rounds: int = 60,
+        clf_round_override: int | None = None,
+        reg_round_override: int | None = None,
+    ) -> "LGBM2StageHurdle":
+        clf_kw: dict[str, Any] = {
+            "params": self.clf_params,
+            "train_set": dtrain_bin,
+            "num_boost_round": int(clf_round_override) if clf_round_override else self.clf_rounds,
+        }
+        if dval_bin is not None:
+            clf_kw["valid_sets"] = [dval_bin]
+            clf_kw["callbacks"] = [lgb.early_stopping(early_stopping_rounds, verbose=False)]
+        self.clf_booster = lgb.train(**clf_kw)
+        bi_c = int(self.clf_booster.best_iteration or 0)
+        self.clf_best_iter_ = bi_c if bi_c > 0 else int(self.clf_booster.current_iteration() or clf_kw["num_boost_round"])
+
+        reg_kw: dict[str, Any] = {
+            "params": self.reg_params,
+            "train_set": dtrain_pos,
+            "num_boost_round": int(reg_round_override) if reg_round_override else self.reg_rounds,
+        }
+        if dval_pos is not None:
+            reg_kw["valid_sets"] = [dval_pos]
+            reg_kw["callbacks"] = [lgb.early_stopping(early_stopping_rounds, verbose=False)]
+        self.reg_booster = lgb.train(**reg_kw)
+        bi_r = int(self.reg_booster.best_iteration or 0)
+        self.reg_best_iter_ = bi_r if bi_r > 0 else int(self.reg_booster.current_iteration() or reg_kw["num_boost_round"])
+        return self
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        if self.clf_booster is None or self.reg_booster is None:
+            raise RuntimeError(f"Model {self.name} must be fitted before predict().")
+        p_pos = np.clip(self.clf_booster.predict(X, num_iteration=self.clf_best_iter_), 0.0, 1.0)
+        y_cond = np.clip(self.reg_booster.predict(X, num_iteration=self.reg_best_iter_), 0.0, None)
+        return np.clip((p_pos * y_cond).astype(np.float32), 0.0, None)
+
+
+class XGBWrapper:
+    """XGBoost 3.x histogram Tweedie wrapper with custom M5-WRMSSE early stopping."""
+
+    def __init__(self, name: str, params: dict[str, Any]) -> None:
+        self.name = name
+        p = dict(params)
+        self.num_boost_round = int(p.pop("n_estimators", 1000))
+        self.xgb_params = p
+        self.booster: xgb.Booster | None = None
+        self.best_iteration_: int = self.num_boost_round
+
+    def fit_dmatrix(
+        self,
+        dtrain: xgb.DMatrix,
+        dval: xgb.DMatrix | None = None,
+        custom_metric: Callable[[np.ndarray, xgb.DMatrix], tuple[str, float]] | None = None,
+        early_stopping_rounds: int = 60,
+    ) -> "XGBWrapper":
+        params = dict(self.xgb_params)
+        kwargs: dict[str, Any] = {
+            "params": params,
+            "dtrain": dtrain,
+            "num_boost_round": self.num_boost_round,
+            "verbose_eval": False,
+        }
+        if dval is not None:
+            kwargs["evals"] = [(dval, "val")]
+            if custom_metric is not None:
+                params["disable_default_eval_metric"] = 1
+                kwargs["custom_metric"] = custom_metric
+            kwargs["early_stopping_rounds"] = early_stopping_rounds
+            kwargs["maximize"] = False
+
+        self.booster = xgb.train(**kwargs)
+        bi = int(getattr(self.booster, "best_iteration", -1))
+        # XGBoost best_iteration is 0-indexed -> iteration count is bi + 1
+        self.best_iteration_ = (bi + 1) if bi >= 0 else self.num_boost_round
+        return self
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        if self.booster is None:
+            raise RuntimeError(f"Model {self.name} must be fitted before predict().")
+        p = self.booster.inplace_predict(X, iteration_range=(0, self.best_iteration_))
+        return np.clip(np.asarray(p, dtype=np.float32), 0.0, None)
+
+
+def _apply_closed_mask(
+    preds: np.ndarray,
+    forecast_dates: np.ndarray,
+    sunday_closed: bool,
+    vn_holiday_closed: bool,
+) -> np.ndarray:
+    closed = is_closed_calendar_day(forecast_dates, sunday_closed=sunday_closed, vn_holiday_closed=vn_holiday_closed)
+    preds[:, closed] = 0.0
+    return preds
 
 
 def forecast_seasonal_naive_7(
@@ -100,15 +204,16 @@ def forecast_seasonal_naive_7(
     forecast_dates: np.ndarray,
     zero_weight_mask: np.ndarray,
     sunday_closed: bool = True,
+    vn_holiday_closed: bool = True,
 ) -> np.ndarray:
-    """Seasonal naive 7-day baseline (last 6 open business days cycled, Sunday=0)."""
     s_len = y_train.shape[0]
     h_len = forecast_dates.shape[0]
     preds = np.zeros((s_len, h_len), dtype=np.float32)
+    closed = is_closed_calendar_day(forecast_dates, sunday_closed=sunday_closed, vn_holiday_closed=vn_holiday_closed)
     buf = y_train[:, -min(6, y_train.shape[1]) :].astype(np.float32, copy=True)
 
-    for j, d in enumerate(forecast_dates):
-        if sunday_closed and pd.Timestamp(d).dayofweek == 6:
+    for j in range(h_len):
+        if closed[j]:
             continue
         p = np.clip(buf[:, 0], 0.0, None).copy()
         p[zero_weight_mask] = 0.0
@@ -123,20 +228,37 @@ def forecast_moving_avg_28(
     forecast_dates: np.ndarray,
     zero_weight_mask: np.ndarray,
     sunday_closed: bool = True,
+    vn_holiday_closed: bool = True,
 ) -> np.ndarray:
-    """Causal 28-business-day moving average held constant on open days (Sunday=0)."""
     s_len = y_train.shape[0]
     h_len = forecast_dates.shape[0]
     w = min(28, y_train.shape[1])
     level = np.clip(y_train[:, -w:].mean(axis=1).astype(np.float32), 0.0, None)
     level[zero_weight_mask] = 0.0
+    preds = np.repeat(level[:, None], h_len, axis=1)
+    return _apply_closed_mask(preds, forecast_dates, sunday_closed, vn_holiday_closed)
 
-    preds = np.zeros((s_len, h_len), dtype=np.float32)
-    for j, d in enumerate(forecast_dates):
-        if sunday_closed and pd.Timestamp(d).dayofweek == 6:
-            continue
-        preds[:, j] = level
-    return preds
+
+def forecast_ewma(
+    y_train: np.ndarray,
+    forecast_dates: np.ndarray,
+    zero_weight_mask: np.ndarray,
+    alpha: float = 0.15,
+    sunday_closed: bool = True,
+    vn_holiday_closed: bool = True,
+) -> np.ndarray:
+    s_len, t_len = y_train.shape
+    h_len = forecast_dates.shape[0]
+    cur = np.zeros(s_len, dtype=np.float32)
+    a = np.float32(alpha)
+    om = np.float32(1.0 - alpha)
+    start_t = max(0, t_len - 200)
+    for t in range(start_t, t_len):
+        cur = a * y_train[:, t] + om * cur
+    cur = np.clip(cur, 0.0, None)
+    cur[zero_weight_mask] = 0.0
+    preds = np.repeat(cur[:, None], h_len, axis=1)
+    return _apply_closed_mask(preds, forecast_dates, sunday_closed, vn_holiday_closed)
 
 
 def forecast_croston_sba(
@@ -145,8 +267,8 @@ def forecast_croston_sba(
     zero_weight_mask: np.ndarray,
     alpha: float = 0.1,
     sunday_closed: bool = True,
+    vn_holiday_closed: bool = True,
 ) -> np.ndarray:
-    """Causal Syntetos-Boylan Approximation (Croston SBA) fitted strictly on y_train."""
     s_len, t_len = y_train.shape
     h_len = forecast_dates.shape[0]
     rate = np.zeros(s_len, dtype=np.float32)
@@ -170,106 +292,58 @@ def forecast_croston_sba(
         rate[s] = (1.0 - alpha / 2.0) * (z / max(p, 1.0))
 
     rate = np.clip(rate, 0.0, None)
-    preds = np.zeros((s_len, h_len), dtype=np.float32)
-    for j, d in enumerate(forecast_dates):
-        if sunday_closed and pd.Timestamp(d).dayofweek == 6:
-            continue
-        preds[:, j] = rate
-    return preds
+    preds = np.repeat(rate[:, None], h_len, axis=1)
+    return _apply_closed_mask(preds, forecast_dates, sunday_closed, vn_holiday_closed)
 
 
-def recursive_forecast_calendar(
-    models: dict[str, LGBMWrapper],
-    model_names: list[str],
-    blend_weights: np.ndarray,
-    init_state: RecursiveFeatureState,
-    forecast_dates: np.ndarray,
-    zero_weight_mask: np.ndarray,
-    sunday_closed: bool = True,
-) -> np.ndarray:
-    """Run true multi-step calendar recursive forecasting without modifying init_state.
-
-    Returns array of shape (n_skus, len(forecast_dates)) in float32.
-    """
-    state = init_state.copy()
-    w = np.asarray(blend_weights, dtype=np.float64)
-    w = w / w.sum() if w.sum() > 0 else np.full(len(model_names), 1.0 / len(model_names))
-
-    s_len = state.y_buf.shape[0]
-    h_len = forecast_dates.shape[0]
-    preds = np.zeros((s_len, h_len), dtype=np.float32)
-    active_idx = np.flatnonzero(~zero_weight_mask)
-
-    for j, d in enumerate(forecast_dates):
-        if sunday_closed and pd.Timestamp(d).dayofweek == 6:
-            continue
-
-        X_step = state.extract_step_features(d)
-        step_pred = np.zeros(s_len, dtype=np.float32)
-        if active_idx.size > 0:
-            X_act = X_step[active_idx]
-            blended = np.zeros(active_idx.shape[0], dtype=np.float64)
-            for name, weight in zip(model_names, w):
-                if weight <= 1e-12:
-                    continue
-                blended += float(weight) * models[name].predict(X_act).astype(np.float64)
-            step_pred[active_idx] = np.clip(blended.astype(np.float32), 0.0, None)
-
-        preds[:, j] = step_pred
-        state.append_prediction(step_pred)
-
-    return preds
-
-
-def direct_forecast_calendar(
-    models: dict[str, LGBMWrapper],
-    model_names: list[str],
-    blend_weights: np.ndarray,
+def direct_forecast_calendar_block(
+    model: LGBMWrapper | LGBM2StageHurdle | XGBWrapper,
     origin_hist: np.ndarray,
-    forecast_dates: np.ndarray,
+    origin_dow_means: np.ndarray,
+    all_forecast_dates: np.ndarray,
+    day_slice: tuple[int, int],
     zero_weight_mask: np.ndarray,
     sunday_closed: bool = True,
+    vn_holiday_closed: bool = True,
 ) -> np.ndarray:
-    """Zero-recursion Direct Multi-Horizon forecast across calendar dates (S, H)."""
-    w = np.asarray(blend_weights, dtype=np.float64)
-    w = w / w.sum() if w.sum() > 0 else np.full(len(model_names), 1.0 / len(model_names))
-
+    """Predict a calendar day slice [d0, d1) using 67 causal direct features."""
+    d0, d1 = int(day_slice[0]), int(day_slice[1])
     s_len = origin_hist.shape[0]
     h_hist = origin_hist.shape[1]
-    h_len = forecast_dates.shape[0]
-    preds = np.zeros((s_len, h_len), dtype=np.float32)
+    n_cal = len(CALENDAR_FEATURES)
+    preds = np.zeros((s_len, d1 - d0), dtype=np.float32)
+
     active_idx = np.flatnonzero(~zero_weight_mask)
     if active_idx.size == 0:
         return preds
 
-    X_act = np.empty((active_idx.shape[0], 8 + h_hist + 1), dtype=np.float32)
-    X_act[:, 8 : 8 + h_hist] = origin_hist[active_idx]
+    closed_all = is_closed_calendar_day(
+        all_forecast_dates, sunday_closed=sunday_closed, vn_holiday_closed=vn_holiday_closed
+    )
+    cal_all = _calendar_matrix(all_forecast_dates)
+    dows_all = np.minimum(pd.to_datetime(all_forecast_dates).dayofweek.to_numpy(), 5)
+
+    exp_mean_col_in_hist = EXP_Y_MEAN_COL_IDX - n_cal
+    exp_mean_act = origin_hist[active_idx, exp_mean_col_in_hist]
+    eps = np.float32(1e-3)
+
+    X_act = np.empty((active_idx.shape[0], n_cal + h_hist + 3), dtype=np.float32)
+    X_act[:, n_cal : n_cal + h_hist] = origin_hist[active_idx]
 
     b_step = 0
-    for j, d in enumerate(forecast_dates):
-        ts = pd.Timestamp(d)
-        if sunday_closed and ts.dayofweek == 6:
+    for j in range(d1):
+        if closed_all[j]:
             continue
         b_step += 1
-        cal_v = (
-            float(ts.dayofweek),
-            float(ts.day),
-            float(ts.month),
-            float(ts.quarter),
-            float(ts.isocalendar().week),
-            1.0 if ts.dayofweek >= 5 else 0.0,
-            1.0 if ts.is_month_start else 0.0,
-            1.0 if ts.is_month_end else 0.0,
-        )
-        for ci, cv in enumerate(cal_v):
-            X_act[:, ci] = cv
-        X_act[:, -1] = float(b_step)
-
-        blended = np.zeros(active_idx.shape[0], dtype=np.float64)
-        for name, weight in zip(model_names, w):
-            if weight <= 1e-12:
-                continue
-            blended += float(weight) * models[name].predict(X_act).astype(np.float64)
-        preds[active_idx, j] = np.clip(blended.astype(np.float32), 0.0, None)
+        if j < d0:
+            continue
+        for ci in range(n_cal):
+            X_act[:, ci] = cal_all[j, ci]
+        tdow = int(dows_all[j])
+        dm = origin_dow_means[active_idx, tdow]
+        X_act[:, n_cal + h_hist] = dm
+        X_act[:, n_cal + h_hist + 1] = np.clip(dm / (exp_mean_act + eps), 0.0, 20.0)
+        X_act[:, n_cal + h_hist + 2] = float(b_step)
+        preds[active_idx, j - d0] = model.predict(X_act)
 
     return preds
