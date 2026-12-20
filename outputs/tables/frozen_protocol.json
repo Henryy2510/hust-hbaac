@@ -1,0 +1,157 @@
+{
+  "protocol_version": "1.0",
+  "frozen_utc": "2026-12-20T16:00:25Z",
+  "seed": 42,
+  "forecast_strategy": "direct_multi_horizon",
+  "split": {
+    "dev_end": "2025-07-11",
+    "purge_days": 0,
+    "test_start": "2025-07-12",
+    "test_end": "2025-09-05",
+    "horizon_days": 56,
+    "cv_blocks": [
+      {
+        "name": "fold1",
+        "val_start": "2025-03-22",
+        "val_end": "2025-05-16"
+      },
+      {
+        "name": "fold2",
+        "val_start": "2025-05-17",
+        "val_end": "2025-07-11"
+      }
+    ]
+  },
+  "feature_columns": [
+    "dow",
+    "dom",
+    "month",
+    "quarter",
+    "woy",
+    "is_weekend",
+    "is_month_start",
+    "is_month_end",
+    "lag_1",
+    "lag_2",
+    "lag_3",
+    "lag_7",
+    "lag_14",
+    "lag_21",
+    "lag_28",
+    "lag_56",
+    "lag_84",
+    "lag_182",
+    "lag_364",
+    "rmean_7",
+    "rstd_7",
+    "rnz_7",
+    "sale_prob_7",
+    "avg_nonzero_7",
+    "rmean_28",
+    "rstd_28",
+    "rnz_28",
+    "sale_prob_28",
+    "avg_nonzero_28",
+    "rmean_84",
+    "rstd_84",
+    "rnz_84",
+    "sale_prob_84",
+    "avg_nonzero_84",
+    "rmean_365",
+    "rstd_365",
+    "rnz_365",
+    "sale_prob_365",
+    "avg_nonzero_365",
+    "days_since_last_sale",
+    "last_nonzero_qty",
+    "exp_y_mean",
+    "exp_active_ratio",
+    "exp_croston_size",
+    "exp_croston_interval",
+    "exp_croston_rate",
+    "UnitPrice_lag_1",
+    "UnitPrice_lag_7",
+    "UnitPrice_chg_7",
+    "UnitPrice_rmean_28",
+    "margin_pct_lag_1",
+    "margin_pct_rmean_28",
+    "horizon_business_days"
+  ],
+  "forbidden_feature_columns": [
+    "CostAmount",
+    "Date",
+    "ItemCode",
+    "Quantity",
+    "SalesAmount",
+    "UnitCost",
+    "UnitCost_capped",
+    "UnitPrice",
+    "UnitPrice_capped",
+    "cost_err",
+    "margin",
+    "margin_capped",
+    "margin_pct",
+    "profit",
+    "sales_err",
+    "y"
+  ],
+  "sunday_closed_rule": true,
+  "train_window_business_days": 300,
+  "direct_train_leads": [
+    3,
+    14,
+    28,
+    42
+  ],
+  "direct_train_stride": 4,
+  "history_keep": 400,
+  "outlier_quantiles": [
+    0.001,
+    0.999
+  ],
+  "candidate_models": [
+    "direct_lgb_l2",
+    "direct_lgb_tweedie_11",
+    "direct_lgb_tweedie_12",
+    "direct_lgb_tweedie_13"
+  ],
+  "shared_lgb_params": {
+    "n_estimators": 1500,
+    "learning_rate": 0.03,
+    "num_leaves": 63,
+    "min_child_samples": 60,
+    "subsample": 0.85,
+    "subsample_freq": 1,
+    "colsample_bytree": 0.85,
+    "reg_alpha": 0.1,
+    "reg_lambda": 1.0,
+    "n_jobs": -1,
+    "verbosity": -1
+  },
+  "best_iterations": {
+    "direct_lgb_l2": 120,
+    "direct_lgb_tweedie_11": 108,
+    "direct_lgb_tweedie_12": 96,
+    "direct_lgb_tweedie_13": 84
+  },
+  "champion_model": "ensemble_slsqp_direct",
+  "champion_selection_metric": "DEV mean 56-day Direct Multi-Horizon M5 Calendar WRMSSE",
+  "blend_weights": {
+    "direct_lgb_l2": 0.026067675144177217,
+    "direct_lgb_tweedie_11": 0.5464952643064274,
+    "direct_lgb_tweedie_12": 0.42743706054939556,
+    "direct_lgb_tweedie_13": 0.0
+  },
+  "dev_cv_summary": {
+    "champion_mean_m5_wrmsse": 0.5081437754478266,
+    "champion_d1_28_wrmsse": 0.4893038705264714,
+    "champion_d29_56_wrmsse": 0.46101766995772364,
+    "best_baseline_name": "baseline_moving_avg_28",
+    "best_baseline_mean_m5_wrmsse": 0.5253130597817511
+  },
+  "runtime": {
+    "wall_sec": 292.7,
+    "peak_rss_mb": 3722.9
+  },
+  "protocol_sha256": "3b0202e8440bad2b51a4fb47e0a7a2f316df17ef09609502e9a091772baa1666"
+}
