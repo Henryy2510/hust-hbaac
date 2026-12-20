@@ -1,0 +1,5 @@
+n_skus,n_train_rows,n_features,train_window_days,prep_sec,batch_feat_sec,recursive_56d_step_sec,peak_rss_mb,cpu_count,platform,cache_state
+2000,600000,52,300,0.078,0.889,0.257,553.8,12,Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44,warm_os_page_cache
+4000,1200000,52,300,0.161,2.158,0.636,784.3,12,Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44,warm_os_page_cache
+8000,2400000,52,300,0.373,6.145,1.359,1380.5,12,Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44,warm_os_page_cache
+15972,4791600,52,300,1.72,11.795,2.57,2661.2,12,Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44,warm_os_page_cache

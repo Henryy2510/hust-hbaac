@@ -1,0 +1,26 @@
+{
+  "files": {
+    "train.csv": {
+      "size_bytes": 45830165,
+      "sha256": "268f5b6f185fb53ddd60e8853177742ec745262a3752fbafa53323a38c7924af"
+    },
+    "sample_submission.csv": {
+      "size_bytes": 2491739,
+      "sha256": "ecf7d8d351d60b08174d9294f85eb1b6f80f81e4d23c5ae60c88a98a0cea48e8"
+    }
+  },
+  "split_summary": {
+    "raw_rows_total": 711980,
+    "raw_rows_dev": 689708,
+    "raw_rows_test": 22272,
+    "n_skus": 15972,
+    "n_sample_sub_rows": 31944,
+    "dev_business_days": 1365,
+    "dev_date_min": "2020-11-17",
+    "dev_date_max": "2025-07-11",
+    "test_calendar_days": 56,
+    "test_open_days": 46,
+    "test_date_min": "2025-07-12",
+    "test_date_max": "2025-09-05"
+  }
+}

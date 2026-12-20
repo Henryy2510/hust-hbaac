@@ -1,0 +1,5 @@
+format,scope,size_mb,write_sec,read_sec,cpu_count,platform,cache_state
+csv,"sparse_daily (490,588 rows)",35.32,1.976,0.257,12,Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44,warm_os_page_cache
+csv.gz,"sparse_daily (490,588 rows)",6.661,8.675,0.354,12,Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44,warm_os_page_cache
+npz_uncompressed,dense_2d (15972x1365),333.229,0.166,0.092,12,Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44,warm_os_page_cache
+npz_compressed,dense_2d (15972x1365),5.432,1.222,0.172,12,Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44,warm_os_page_cache

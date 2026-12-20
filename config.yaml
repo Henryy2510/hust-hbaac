@@ -1,0 +1,71 @@
+paths:
+  raw_train: train.csv
+  sample_submission: sample_submission.csv
+  work_dir: work
+  outputs_dir: outputs
+  dev_panel: work/dev_panel.npz
+  test_locked: work/gold_test_locked.npz
+  frozen_protocol: outputs/tables/frozen_protocol.json
+  test_results: outputs/tables/test_results.json
+
+split:
+  dev_end: "2025-07-11"
+  purge_days: 0
+  test_start: "2025-07-12"
+  test_end: "2025-09-05"
+  horizon_days: 56
+  dev_cv_folds:
+    - name: fold1
+      val_start: "2025-03-22"
+      val_end: "2025-05-16"
+    - name: fold2
+      val_start: "2025-05-17"
+      val_end: "2025-07-11"
+
+pipeline:
+  seed: 42
+  forecast_strategy: direct_multi_horizon
+  early_stop_business_days: 56
+  train_window_business_days: 300
+  direct_train_leads: [3, 14, 28, 42]
+  direct_train_stride: 4
+  history_keep: 400
+  early_stopping_rounds: 60
+  sunday_closed_rule: true
+  outlier_quantiles: [0.001, 0.999]
+  croston_alpha: 0.1
+  zero_weight_clip_floor: 0.0
+
+models:
+  shared_lgb_params:
+    n_estimators: 1500
+    learning_rate: 0.03
+    num_leaves: 63
+    min_child_samples: 60
+    subsample: 0.85
+    subsample_freq: 1
+    colsample_bytree: 0.85
+    reg_alpha: 0.1
+    reg_lambda: 1.0
+    n_jobs: -1
+    verbosity: -1
+  candidates:
+    - name: direct_lgb_l2
+      objective: regression
+      log_target: false
+      seed_offset: 1
+    - name: direct_lgb_tweedie_11
+      objective: tweedie
+      tweedie_variance_power: 1.1
+      log_target: false
+      seed_offset: 2
+    - name: direct_lgb_tweedie_12
+      objective: tweedie
+      tweedie_variance_power: 1.2
+      log_target: false
+      seed_offset: 3
+    - name: direct_lgb_tweedie_13
+      objective: tweedie
+      tweedie_variance_power: 1.3
+      log_target: false
+      seed_offset: 4

@@ -1,0 +1,51 @@
+# Python & virtual environment
+__pycache__/
+*.py[oc]
+*.pyo
+*.pyd
+build/
+dist/
+wheels/
+*.egg-info
+.venv/
+.pytest_cache/
+.mypy_cache/
+
+# Scratch & isolated binary/data artifacts
+work/
+outputs_dev/
+*.parquet
+*.csv.gz
+*.feather
+*.pkl
+*.joblib
+*.npz
+
+# Large raw / intermediate / submission CSVs (kept local, excluded from git)
+train.csv
+train_clean.csv
+sample_submission.csv
+submission*.csv
+data/*.csv
+data/*.ipynb
+metrics_*.json
+
+# Keep committed small evaluation/benchmark tables in outputs/tables/
+!outputs/tables/*.csv
+
+# Pre-existing untracked local clutter (kept intact on disk)
+Maternal Health Risk Prediction Challenge/
+model_v2_*.py
+model_v3_*.py
+model_v4_*.py
+model_v5_*.py
+model_v7_*.py
+error*.html
+ml_audit_dashboard.html
+datayasss1.ipynb
+Agent.md
+comment.md
+main.py
+train_model.py
+validate.py
+.python-version

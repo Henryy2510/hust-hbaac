@@ -1,0 +1,54 @@
+{
+  "n_calendar_days_dev": 1698,
+  "sundays_total_dev": 242,
+  "sundays_open_dev": 4,
+  "zero_day_share_panel": 0.9788645697736607,
+  "zero_weight_skus": 2176,
+  "positive_weight_skus": 13796,
+  "top100_weight_share": 0.3978700041770935,
+  "top1000_weight_share": 0.7478722929954529,
+  "top5000_weight_share": 0.9588644504547119,
+  "anomaly_counts": {
+    "Qty < 0 (returns)": 36398,
+    "Qty == 0": 3091,
+    "Q>0 & P<=0": 10340,
+    "Q>0 & C<=0": 18213,
+    "Q>0 & SalesErr>1": 249002,
+    "Q>0 & CostErr>1": 4985
+  },
+  "syntetos_boylan": {
+    "smooth": 0,
+    "erratic": 0,
+    "intermittent": 9168,
+    "lumpy": 2846,
+    "insufficient_obs_lt2": 3958
+  },
+  "unit_price_quantiles_pos": {
+    "p0.1": 8000.0,
+    "p0.5": 18000.0,
+    "p5": 60000.0,
+    "p25": 180000.0,
+    "p50": 330000.0,
+    "p75": 830000.0,
+    "p95": 1950000.0,
+    "p99.5": 4983990.0,
+    "p99.9": 10500000.0,
+    "mean": 637674.75,
+    "std": 933373.8125
+  },
+  "unit_cost_quantiles_pos": {
+    "p0.1": 190.0,
+    "p0.5": 5662.5927734375,
+    "p5": 33899.140625,
+    "p25": 123559.1015625,
+    "p50": 240630.125,
+    "p75": 623406.125,
+    "p95": 1497520.25,
+    "p99.5": 3600776.25,
+    "p99.9": 7689961.0,
+    "mean": 473585.53125,
+    "std": 673008.5625
+  },
+  "daily_total_y_mean": 1772.3450927734375,
+  "daily_total_y_median": 1716.0
+}

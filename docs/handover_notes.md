@@ -1,0 +1,58 @@
+# Handover Notes (`hust-hbaac`)
+
+## Gate 0 — Environment Fix, Repo Cleanup & Governance (2026-12-20)
+- **Completed Skills:** `data-ml-workflow`, `git-guardrails`
+- **Inputs Verified:** Raw `train.csv` (711,980 rows, 15,972 SKUs, `2020-11-17` .. `2025-09-05`, 1,411 business days / 1,754 calendar days); `sample_submission.csv` (31,944 rows, exact SKU match, 0 underscores); `.venv/bin/python` repaired (Python 3.11.15, pandas 3.0.3, lightgbm 4.6.0, sklearn 1.8.0).
+- **Artifacts Written:** `.agents/hooks.json`, `.agents/hooks/block-dangerous-git.sh`, `.gitignore`, `config.yaml`, `docs/spec_checklist.md`, `docs/GLOSSARY.md`, `docs/handover_notes.md`.
+- **Repo Cleanup:** Removed buggy tracked models (`model.ipynb`, `model_v1.ipynb`, `model_v5_lgb_1.py`, `model_v6_lgb_1.py`); untracked large CSVs while preserving local files on disk.
+- **Hygiene Check:** Hook tested — `git push origin main` returned `decision: deny`.
+- **Decisions & Proxies:** Binary isolated splits stored as `.npz` in `work/` (since `pyarrow` is not installed); tests run via `unittest` (since `pytest` is not installed); `purge_days = 0` documented for 1-day end-of-day target; `Sunday = 0` closed-day rule applied.
+- **Open Risks / User Sign-Off Needed:** None for Gate 0; proceed to Phase 1 (DEV-only EDA).
+
+## Gate 1 — Data Manifest, Storage Benchmark & DEV-Only 5-Part EDA (2026-12-20)
+- **Completed Skills:** `exploratory-data-analysis`
+- **Inputs Verified:** Raw `train.csv` reconciled exactly (`689,708 DEV + 22,272 TEST = 711,980`); `15,972` SKUs match `sample_submission.csv` (`31,944` rows); `max_date <= 2025-07-11` asserted in `load_dev_panel` and `eda_dev.py`.
+- **Artifacts Written:** `work/dev_panel.npz`, `work/gold_test_locked.npz` (isolated, untracked), `outputs/tables/data_manifest.json`, `outputs/tables/storage_benchmark.csv`, `outputs/tables/dev_eda_summary.json`, `docs/data_quality_report.md`, and 4 figures in `outputs/figures/eda_*.png`.
+- **Storage Benchmark Highlights:** `npz_compressed` compresses dense 2D `(15,972 x 1,365)` from `333.23 MB` to `5.43 MB` (`0.172s` read, warm OS cache).
+- **Decisions & Proxies:** Legacy `data/train_fixed_*.csv` dropped due to confirmed full-span look-ahead edits; `sales_err`/`cost_err` placed in `FORBIDDEN_COLUMNS`.
+- **Open Risks / User Sign-Off Needed:** None; proceed to Phase 2 (TDD anti-leakage tests + 2D NumPy feature pipeline).
+
+## Gate 2 — TDD Anti-Leakage Suite, Causal 2D NumPy Feature Engine & Scaling Benchmark (2026-12-20)
+- **Completed Skills:** `tdd`, `feature-engineering`
+- **Inputs Verified:** 10/10 `unittest` checks pass in `0.092s` (forbidden-column exclusion, same-day perturbation invariance `0.0`, truncation look-ahead invariance `< 1e-12`, test-corruption invariance, no-`.bfill()` leading price test, recursive-step vs batch parity, chunked-matrix parity, NumPy-vs-Pandas feature parity, exact WRMSSE hand calculation, underscore-safe submission ID parsing).
+- **Artifacts Written:** `src/preprocess.py`, `src/metrics.py`, `src/features.py`, `tests/test_anti_leakage.py`, `tests/test_parity_and_metrics.py`, `scripts/benchmark_scaling.py`, `outputs/tables/scaling_benchmark.csv`.
+- **Scaling Benchmark (isolated per-scale subprocesses, `train_window_days=300`, 52 causal features, warm OS cache):**
+  - `2,000 SKUs` (`600k` rows): `prep=0.078s`, `batch=0.889s`, `rec56d=0.257s`, `peak_rss=553.8 MB`
+  - `4,000 SKUs` (`1.2M` rows): `prep=0.161s`, `batch=2.158s`, `rec56d=0.636s`, `peak_rss=784.3 MB`
+  - `8,000 SKUs` (`2.4M` rows): `prep=0.373s`, `batch=6.145s`, `rec56d=1.359s`, `peak_rss=1380.5 MB`
+  - `15,972 SKUs` (`4.79M` rows): `prep=1.720s`, `batch=11.795s`, `rec56d=2.570s`, `peak_rss=2661.2 MB`
+- **Decisions & Proxies:** Chunked `build_training_matrix` (`sku_chunk_size=1024`), reduced `train_window_business_days` from `500` to `300`, and switched `LGBMWrapper` to native `lgb.train` with pre-constructed `lgb.Dataset(free_raw_data=True)` reuse across raw-target models then `set_label(log1p(y))`.
+- **Open Risks / User Sign-Off Needed:** None; proceed to Phase 3 (`src/dev_pipeline.py`).
+
+## Gate 3 — Direct Multi-Horizon DEV Modeling, Pre-Freeze Audit & Protocol Lock (2026-12-20)
+- **Completed Skills:** `systematic-debugging`, `analyst-peer-reviewer`, `code-review` (self-audit against `docs/spec_checklist.md`)
+- **Inputs Verified:** Isolated `work/dev_panel.npz` (`max_date = 2025-07-11`); 12/12 `unittest` checks PASS (`0.133s`); `src/dev_pipeline.py` has zero references to `gold_test_locked` / `test_results` / `--evaluate-test`; `src/eval_test_once.py --help` exits `0`.
+- **Modeling Pivot (from DEV diagnostics only):**
+  1. Initial recursive LightGBM run trailed `baseline_moving_avg_28` (`0.5253`) because feeding continuous predicted floats (`yp > 0`) back into sparse binary-indicator features (`days_since_last_sale`, `rnz_w`, `sale_prob_w`, `avg_nonzero_w`) collapsed every SKU to active-every-day (`lgb_huber_log1p` exploded `0.7532 -> 1.1848`).
+  2. Switching to **Direct Multi-Horizon LightGBM** (frozen-origin causal history `<= t - h`, target calendar at `t`, `horizon_business_days = h`, `leads = [3, 14, 28, 42]`, `stride = 4`) eliminated recursive shift and cut Fold 1–2 WRMSSE below every baseline.
+  3. Initial `direct_lgb_poisson` suffered unbounded log-link divergence (`1.4990` WRMSSE); replaced with `direct_lgb_tweedie_11` (`p = 1.1`) which converged cleanly (`0.5087` mean M5-WRMSSE). Added `< 0.02` SLSQP weight pruning to block spurious noise weights.
+- **DEV CV Summary (2 x 56-Day Calendar Folds, Lower is Better):**
+  - `ensemble_slsqp_direct` (champion): `0.508144` (`d1-28=0.4893`, `d29-56=0.4610`, `active_scale=0.3832`, `RMSE=3.8552`, `MAE=0.1339`)
+  - `direct_lgb_tweedie_11`: `0.508708` (`iters=105/111`, frozen `108`)
+  - `direct_lgb_tweedie_12`: `0.509180` (`iters=94/97`, frozen `96`)
+  - `ensemble_equal_direct`: `0.509414`
+  - `direct_lgb_l2`: `0.515973` (`iters=175/64`, frozen `120`)
+  - `baseline_moving_avg_28`: `0.525313`
+  - `direct_lgb_tweedie_13`: `0.526446` (`iters=84/84`, frozen `84`)
+  - `baseline_croston_sba`: `0.584859`
+  - `baseline_seasonal_naive_7`: `0.703339`
+- **Frozen Protocol:** `outputs/tables/frozen_protocol.json`
+  - `champion_model`: `ensemble_slsqp_direct`
+  - `blend_weights`: `direct_lgb_tweedie_11 = 0.5465`, `direct_lgb_tweedie_12 = 0.4274`, `direct_lgb_l2 = 0.0261`, `direct_lgb_tweedie_13 = 0.0`
+  - `protocol_sha256`: `3b0202e8440bad2b51a4fb47e0a7a2f316df17ef09609502e9a091772baa1666`
+  - `runtime`: `wall=292.7s`, `peak_rss=3722.9 MB` (completed cleanly with zero OOM)
+- **Peer-Review & Code-Review Audit Sign-Off:**
+  - All 6 prior audit flaws (C1–C5, M1, m1–m2) resolved and covered by automated unit tests or hygiene checks. Zero `Critical` findings remain.
+  - Known minor limitation: `peak_rss=3,722.9 MB` on `3.6–3.85M x 53` training matrix during Dataset construction (documented; runs cleanly in < 5 min on 12-core machine).
+- **Hygiene Check:** Pending `check_holdout_hygiene.py --stage pre-freeze` after freeze commit.
+- **Open Risks / User Sign-Off Needed:** **HARD STOP GATE 3** — awaiting explicit user approval before running `eval_test_once.py --evaluate-test` (Phase 4) and generating `scripts/generate_submission.py`, `README.md`, and `report/report.pdf` (Phase 5).
