@@ -1,8 +1,8 @@
 {
-  "protocol_version": "1.0",
-  "frozen_utc": "2026-12-20T16:00:25Z",
+  "protocol_version": "2.0",
+  "frozen_utc": "2026-12-20T16:32:55Z",
   "seed": 42,
-  "forecast_strategy": "direct_multi_horizon",
+  "forecast_strategy": "direct_2block_multi_family",
   "split": {
     "dev_end": "2025-07-11",
     "purge_days": 0,
@@ -12,11 +12,16 @@
     "cv_blocks": [
       {
         "name": "fold1",
+        "val_start": "2025-01-25",
+        "val_end": "2025-03-21"
+      },
+      {
+        "name": "fold2",
         "val_start": "2025-03-22",
         "val_end": "2025-05-16"
       },
       {
-        "name": "fold2",
+        "name": "fold3",
         "val_start": "2025-05-17",
         "val_end": "2025-07-11"
       }
@@ -31,6 +36,9 @@
     "is_weekend",
     "is_month_start",
     "is_month_end",
+    "is_vn_holiday",
+    "days_since_prev_holiday",
+    "days_to_next_holiday",
     "lag_1",
     "lag_2",
     "lag_3",
@@ -75,6 +83,17 @@
     "UnitPrice_rmean_28",
     "margin_pct_lag_1",
     "margin_pct_rmean_28",
+    "ewma_005",
+    "ewma_015",
+    "ewma_030",
+    "trend_7_28",
+    "trend_28_84",
+    "trend_28_365",
+    "store_rmean_7",
+    "store_rmean_28",
+    "sku_share_of_store_28",
+    "sku_target_dow_rmean",
+    "sku_target_dow_ratio",
     "horizon_business_days"
   ],
   "forbidden_feature_columns": [
@@ -96,62 +115,159 @@
     "y"
   ],
   "sunday_closed_rule": true,
+  "vn_holiday_closed_rule": true,
+  "sample_weight_mode": "inv_sqrt_scale",
   "train_window_business_days": 300,
-  "direct_train_leads": [
-    3,
-    14,
-    28,
-    42
-  ],
-  "direct_train_stride": 4,
   "history_keep": 400,
+  "ewma_anchor_alpha": 0.15,
   "outlier_quantiles": [
     0.001,
     0.999
   ],
+  "blocks": {
+    "short": {
+      "day_slice": [
+        0,
+        28
+      ],
+      "leads": [
+        3,
+        14,
+        26
+      ],
+      "stride": 8,
+      "es_slice": [
+        0,
+        24
+      ]
+    },
+    "long": {
+      "day_slice": [
+        28,
+        56
+      ],
+      "leads": [
+        30,
+        42
+      ],
+      "stride": 6,
+      "es_slice": [
+        24,
+        56
+      ]
+    }
+  },
   "candidate_models": [
-    "direct_lgb_l2",
-    "direct_lgb_tweedie_11",
-    "direct_lgb_tweedie_12",
-    "direct_lgb_tweedie_13"
+    {
+      "name": "lgb_tweedie_11",
+      "family": "lgb",
+      "objective": "tweedie",
+      "tweedie_variance_power": 1.1,
+      "seed_offset": 1
+    },
+    {
+      "name": "lgb_tweedie_12",
+      "family": "lgb",
+      "objective": "tweedie",
+      "tweedie_variance_power": 1.2,
+      "seed_offset": 2
+    },
+    {
+      "name": "lgb_extratrees_tweedie",
+      "family": "lgb",
+      "objective": "tweedie",
+      "tweedie_variance_power": 1.15,
+      "extra_trees": true,
+      "seed_offset": 3
+    },
+    {
+      "name": "xgb_tweedie_115",
+      "family": "xgb",
+      "objective": "reg:tweedie",
+      "tweedie_variance_power": 1.15,
+      "seed_offset": 4
+    },
+    {
+      "name": "lgb_hurdle_2stage",
+      "family": "hurdle",
+      "seed_offset": 5
+    }
   ],
   "shared_lgb_params": {
-    "n_estimators": 1500,
-    "learning_rate": 0.03,
+    "n_estimators": 500,
+    "learning_rate": 0.05,
     "num_leaves": 63,
     "min_child_samples": 60,
+    "max_bin": 127,
     "subsample": 0.85,
     "subsample_freq": 1,
     "colsample_bytree": 0.85,
     "reg_alpha": 0.1,
     "reg_lambda": 1.0,
-    "n_jobs": -1,
+    "n_jobs": 4,
     "verbosity": -1
   },
-  "best_iterations": {
-    "direct_lgb_l2": 120,
-    "direct_lgb_tweedie_11": 108,
-    "direct_lgb_tweedie_12": 96,
-    "direct_lgb_tweedie_13": 84
+  "shared_xgb_params": {
+    "n_estimators": 500,
+    "learning_rate": 0.06,
+    "max_depth": 6,
+    "min_child_weight": 50,
+    "max_bin": 63,
+    "tree_method": "hist",
+    "subsample": 0.85,
+    "colsample_bytree": 0.85,
+    "reg_alpha": 0.1,
+    "reg_lambda": 1.0,
+    "nthread": 4,
+    "verbosity": 0
   },
-  "champion_model": "ensemble_slsqp_direct",
-  "champion_selection_metric": "DEV mean 56-day Direct Multi-Horizon M5 Calendar WRMSSE",
-  "blend_weights": {
-    "direct_lgb_l2": 0.026067675144177217,
-    "direct_lgb_tweedie_11": 0.5464952643064274,
-    "direct_lgb_tweedie_12": 0.42743706054939556,
-    "direct_lgb_tweedie_13": 0.0
+  "best_iterations_by_block": {
+    "short": {
+      "lgb_tweedie_11": 239,
+      "lgb_tweedie_12": 255,
+      "lgb_extratrees_tweedie": 167,
+      "xgb_tweedie_115": 180,
+      "lgb_hurdle_2stage": {
+        "clf": 113,
+        "reg": 27
+      }
+    },
+    "long": {
+      "lgb_tweedie_11": 115,
+      "lgb_tweedie_12": 72,
+      "lgb_extratrees_tweedie": 107,
+      "xgb_tweedie_115": 80,
+      "lgb_hurdle_2stage": {
+        "clf": 85,
+        "reg": 31
+      }
+    }
+  },
+  "champion_model": "ensemble_slsqp_2block_anchors",
+  "champion_selection_metric": "DEV 3-fold mean 56-day M5 Calendar WRMSSE (2-block direct)",
+  "blend_weights_short": {
+    "lgb_tweedie_11": 0.2545589375027664,
+    "xgb_tweedie_115": 0.27987852706385663,
+    "baseline_ewma_015": 0.4655625354333771
+  },
+  "blend_weights_long": {
+    "lgb_tweedie_11": 0.2617632324744424,
+    "lgb_extratrees_tweedie": 0.3436220844102038,
+    "baseline_moving_avg_28": 0.10743162243560635,
+    "baseline_ewma_015": 0.28718306067974747
   },
   "dev_cv_summary": {
-    "champion_mean_m5_wrmsse": 0.5081437754478266,
-    "champion_d1_28_wrmsse": 0.4893038705264714,
-    "champion_d29_56_wrmsse": 0.46101766995772364,
-    "best_baseline_name": "baseline_moving_avg_28",
-    "best_baseline_mean_m5_wrmsse": 0.5253130597817511
+    "champion_3fold_mean_m5_wrmsse": 0.5018374894694145,
+    "champion_f23_mean_m5_wrmsse": 0.5103549597170847,
+    "champion_d1_28_wrmsse": 0.4357938193844379,
+    "champion_d29_56_wrmsse": 0.48906743937721037,
+    "best_baseline_name": "baseline_ewma_015",
+    "best_baseline_3fold_mean_m5_wrmsse": 0.5134587101933926,
+    "v1_comparable_champion_f23_m5_wrmsse": 0.508144
   },
   "runtime": {
-    "wall_sec": 292.7,
-    "peak_rss_mb": 3722.9
+    "wall_sec": 510.4,
+    "max_fold_peak_rss_mb": 1865.1
   },
-  "protocol_sha256": "3b0202e8440bad2b51a4fb47e0a7a2f316df17ef09609502e9a091772baa1666"
+  "protocol_sha256": "6f54bc9b1214b96121e1d557ec019582f622568bfb9537de2dec4458237e39ac"
 }
