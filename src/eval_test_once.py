@@ -61,7 +61,7 @@ def plot_holdout_diagnostics(
 
     fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.3), dpi=200)
     axes[0].plot(dt, tot_true, label="Actual Total Units", color="#1f77b4", lw=1.8)
-    axes[0].plot(dt, tot_pred, label="Frozen v2 Forecast", color="#ff7f0e", lw=1.8, ls="--")
+    axes[0].plot(dt, tot_pred, label="Frozen v2.1 Forecast", color="#ff7f0e", lw=1.8, ls="--")
     axes[0].axvline(dt[27], color="gray", ls=":", lw=1.1, label="D28 / D29 boundary")
     axes[0].set_title("Locked Holdout Total Daily Demand (56 Days)")
     axes[0].set_ylabel("Units")
@@ -289,6 +289,20 @@ def main() -> None:
 
     fig_path = resolve_path(cfg["paths"]["outputs_dir"]) / "figures" / "holdout_forecast_diagnostics.png"
     plot_holdout_diagnostics(cal_dates, y_test_cal, pred_cal32, fig_path)
+
+    # Save locked predictions + DEV-only last price/cost for Phase 5 diagnostics (never overwrites test_results.json)
+    diag_npz = resolve_path(cfg["paths"]["work_dir"]) / "test_predictions_locked.npz"
+    diag_npz.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        diag_npz,
+        cal_dates=cal_dates.astype("datetime64[D]"),
+        y_test_cal=y_test_cal.astype(np.float32),
+        open_mask=open_mask,
+        pred_champion=pred_cal32,
+        last_unit_price=proc_dev.unit_price[:, -1].astype(np.float32),
+        last_unit_cost=proc_dev.unit_cost[:, -1].astype(np.float32),
+        **{f"pred_{k}": v.astype(np.float32) for k, v in baseline_preds.items()},
+    )
 
     qs = [0.0, 0.5, 0.9, 0.99]
     results = {

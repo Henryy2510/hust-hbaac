@@ -1,0 +1,99 @@
+{
+  "evaluated_utc": "2026-12-21T01:50:23Z",
+  "protocol_version": "2.1",
+  "protocol_sha256": "3ef96e5b146c1400a07401c202c99077920240adebe3fb6d54abc9a93d0ee528",
+  "forecast_strategy": "direct_2block_multi_family_v21",
+  "champion_model": "ensemble_slsqp_2block_anchors",
+  "blend_weights_short": {
+    "lgb_tweedie_11": 0.06066906383999466,
+    "lgb_residual_l2": 0.43367435486645706,
+    "xgb_tweedie_115": 0.41477304003770654,
+    "baseline_ewma_015": 0.09088354125584172
+  },
+  "blend_weights_long": {
+    "lgb_residual_l2": 0.2858820873437789,
+    "xgb_tweedie_115": 0.5030176694384263,
+    "baseline_moving_avg_28": 0.21110024321779486
+  },
+  "best_iterations_by_block": {
+    "short": {
+      "lgb_tweedie_11": 93,
+      "lgb_tweedie_12": 140,
+      "lgb_extratrees_tweedie": 81,
+      "lgb_residual_l2": 71,
+      "xgb_tweedie_115": 155
+    },
+    "long": {
+      "lgb_tweedie_11": 150,
+      "lgb_tweedie_12": 178,
+      "lgb_extratrees_tweedie": 121,
+      "lgb_residual_l2": 78,
+      "xgb_tweedie_115": 106
+    }
+  },
+  "test_window": {
+    "start": "2025-07-12",
+    "end": "2025-09-05",
+    "calendar_days": 56,
+    "open_days": 46,
+    "n_skus": 15972
+  },
+  "champion_metrics": {
+    "m5_calendar_wrmsse": 0.48112033558972367,
+    "active_scale_calendar_wrmsse": 0.3731320160363772,
+    "calendar_rmse": 2.435943262756665,
+    "calendar_mae": 0.11908294258586957,
+    "m5_wrmsse_d1_28": 0.4306800469292897,
+    "m5_wrmsse_d29_56": 0.4569020155397079
+  },
+  "baseline_metrics": {
+    "baseline_seasonal_naive_7": {
+      "m5_calendar_wrmsse": 0.6218776926896176,
+      "active_scale_calendar_wrmsse": 0.4850401217121109,
+      "calendar_rmse": 3.0044129648015288,
+      "calendar_mae": 0.13706352187757145,
+      "m5_wrmsse_d1_28": 0.5890034172355723,
+      "m5_wrmsse_d29_56": 0.5890889400704853
+    },
+    "baseline_moving_avg_28": {
+      "m5_calendar_wrmsse": 0.47374874006747125,
+      "active_scale_calendar_wrmsse": 0.3656227691255529,
+      "calendar_rmse": 2.5169902574604306,
+      "calendar_mae": 0.12242434317060188,
+      "m5_wrmsse_d1_28": 0.4164122409544538,
+      "m5_wrmsse_d29_56": 0.45816890019242185
+    },
+    "baseline_ewma_015": {
+      "m5_calendar_wrmsse": 0.4751764923778371,
+      "active_scale_calendar_wrmsse": 0.3649518548479952,
+      "calendar_rmse": 2.544727564581955,
+      "calendar_mae": 0.12588261435594275,
+      "m5_wrmsse_d1_28": 0.4179779921993799,
+      "m5_wrmsse_d29_56": 0.46122715629004035
+    },
+    "baseline_croston_sba": {
+      "m5_calendar_wrmsse": 0.5455522287020316,
+      "active_scale_calendar_wrmsse": 0.4024870744064345,
+      "calendar_rmse": 2.6207421542409572,
+      "calendar_mae": 0.20780300220116923,
+      "m5_wrmsse_d1_28": 0.5004024652221369,
+      "m5_wrmsse_d29_56": 0.5257099398963879
+    }
+  },
+  "prediction_diagnostics": {
+    "quantiles": {
+      "0.0": 0.0,
+      "0.5": 0.0023431358858942986,
+      "0.9": 0.0790150985121727,
+      "0.99": 1.2543842792510986
+    },
+    "near_zero_share": 0.27505724303244966,
+    "total_actual_units": 74413.0,
+    "total_predicted_units": 64763.04296875,
+    "open_days_actual_mean": 1617.6739501953125,
+    "open_days_predicted_mean": 1378.727783203125,
+    "all_finite": true,
+    "all_non_negative": true
+  },
+  "wall_sec": 80.7
+}
