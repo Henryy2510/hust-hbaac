@@ -17,6 +17,7 @@ class ProcessedPanel:
     unit_price: np.ndarray  # float32, shape (S, T), finite & capped
     unit_cost: np.ndarray  # float32, shape (S, T), finite & capped
     margin_pct: np.ndarray  # float32, shape (S, T), finite & clipped
+    price_quartile_edges: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     @property
     def n_skus(self) -> int:
@@ -35,6 +36,7 @@ class ProcessedPanel:
             unit_price=self.unit_price[:, start_idx:end_idx].copy(),
             unit_cost=self.unit_cost[:, start_idx:end_idx].copy(),
             margin_pct=self.margin_pct[:, start_idx:end_idx].copy(),
+            price_quartile_edges=self.price_quartile_edges,
         )
 
 
@@ -47,7 +49,6 @@ def _forward_fill_2d(arr: np.ndarray, init_last: np.ndarray | None, fallback: fl
     if t_len == 0:
         return out
 
-    # Seed column 0 missing values from previous split's last value or train median
     seed = np.full(s_len, np.float32(fallback), dtype=np.float32)
     if init_last is not None:
         valid_init = np.isfinite(init_last) & (init_last > 0.0)
@@ -64,7 +65,7 @@ def _forward_fill_2d(arr: np.ndarray, init_last: np.ndarray | None, fallback: fl
 
 
 class CausalPricePreprocessor:
-    """Fits medians and outlier caps strictly on train_panel, transforms causally."""
+    """Fits medians, outlier caps, and price-tier quartiles strictly on train_panel."""
 
     def __init__(self, low_q: float = 0.001, high_q: float = 0.999) -> None:
         self.low_q = float(low_q)
@@ -75,6 +76,7 @@ class CausalPricePreprocessor:
         self.price_hi_: float = 0.0
         self.cost_lo_: float = 0.0
         self.cost_hi_: float = 0.0
+        self.price_quartile_edges_: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._fitted: bool = False
 
     def fit(self, train_panel: PanelData) -> "CausalPricePreprocessor":
@@ -87,10 +89,13 @@ class CausalPricePreprocessor:
             self.price_median_ = 0.0
             self.price_lo_ = 0.0
             self.price_hi_ = 0.0
+            self.price_quartile_edges_ = (0.0, 0.0, 0.0)
         else:
             self.price_median_ = float(np.median(p_pos))
             self.price_lo_ = float(np.quantile(p_pos, self.low_q))
             self.price_hi_ = float(np.quantile(p_pos, self.high_q))
+            q25, q50, q75 = np.quantile(p_pos, [0.25, 0.50, 0.75])
+            self.price_quartile_edges_ = (float(q25), float(q50), float(q75))
 
         if c_pos.size == 0:
             self.cost_median_ = 0.0
@@ -131,4 +136,5 @@ class CausalPricePreprocessor:
             unit_price=price_cap,
             unit_cost=cost_cap,
             margin_pct=margin_pct,
+            price_quartile_edges=self.price_quartile_edges_,
         )

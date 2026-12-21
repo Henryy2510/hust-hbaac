@@ -1,4 +1,4 @@
-"""Strictly causal 2D NumPy feature engine (v2: holidays, EWMA, trends, store context, SKU-DOW)."""
+"""Strictly causal 2D NumPy feature engine (v2.1: 73 features with Fourier & causal peer tiers)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -30,6 +30,10 @@ CALENDAR_FEATURES: tuple[str, ...] = (
     "is_vn_holiday",
     "days_since_prev_holiday",
     "days_to_next_holiday",
+    "dow_sin",
+    "dow_cos",
+    "woy_sin",
+    "woy_cos",
 )
 LAG_FEATURES: tuple[str, ...] = tuple(f"lag_{k}" for k in LAGS)
 ROLL_FEATURES: tuple[str, ...] = tuple(
@@ -55,10 +59,16 @@ PRICE_FEATURES: tuple[str, ...] = (
 )
 EWMA_FEATURES: tuple[str, ...] = tuple(name for name, _ in EWMA_ALPHAS)
 TREND_FEATURES: tuple[str, ...] = ("trend_7_28", "trend_28_84", "trend_28_365")
-STORE_FEATURES: tuple[str, ...] = ("store_rmean_7", "store_rmean_28", "sku_share_of_store_28")
+STORE_FEATURES: tuple[str, ...] = (
+    "store_rmean_7",
+    "store_rmean_28",
+    "sku_share_of_store_28",
+    "peer_price_tier_rmean_28",
+    "sku_vs_peer_28",
+)
 DOW_TARGET_FEATURES: tuple[str, ...] = ("sku_target_dow_rmean", "sku_target_dow_ratio")
 
-# 64 base causal features (for RecursiveFeatureState & batch tensor)
+# 70 base causal features
 FEATURE_NAMES: tuple[str, ...] = (
     CALENDAR_FEATURES
     + LAG_FEATURES
@@ -71,12 +81,14 @@ FEATURE_NAMES: tuple[str, ...] = (
     + STORE_FEATURES
 )
 
-# 67 direct multi-horizon causal features
+# 73 direct multi-horizon causal features
 DIRECT_FEATURE_NAMES: tuple[str, ...] = (
     FEATURE_NAMES + DOW_TARGET_FEATURES + ("horizon_business_days",)
 )
 
 EXP_Y_MEAN_COL_IDX: int = FEATURE_NAMES.index("exp_y_mean")
+RMEAN_28_COL_IDX: int = DIRECT_FEATURE_NAMES.index("rmean_28")
+EWMA_015_COL_IDX: int = DIRECT_FEATURE_NAMES.index("ewma_015")
 
 assert set(FEATURE_NAMES).isdisjoint(FORBIDDEN_COLUMNS), (
     f"Leakage gate violated: {set(FEATURE_NAMES).intersection(FORBIDDEN_COLUMNS)}"
@@ -87,7 +99,7 @@ assert set(DIRECT_FEATURE_NAMES).isdisjoint(FORBIDDEN_COLUMNS), (
 
 
 def _calendar_matrix(dates: np.ndarray) -> np.ndarray:
-    """Return calendar + Vietnam statutory holiday features of shape (T, 11) in float32."""
+    """Return calendar + Vietnam statutory holiday + Fourier features of shape (T, 15) in float32."""
     dt = pd.to_datetime(dates)
     dow = dt.dayofweek.to_numpy(dtype=np.float32)
     dom = dt.day.to_numpy(dtype=np.float32)
@@ -98,8 +110,13 @@ def _calendar_matrix(dates: np.ndarray) -> np.ndarray:
     is_month_start = dt.is_month_start.astype(np.float32)
     is_month_end = dt.is_month_end.astype(np.float32)
     hol_feats = holiday_calendar_features(dates)  # (T, 3)
+
+    dow_ang = (2.0 * np.pi * dow / 7.0).astype(np.float32)
+    woy_ang = (2.0 * np.pi * woy / 52.1775).astype(np.float32)
+    fourier = np.column_stack([np.sin(dow_ang), np.cos(dow_ang), np.sin(woy_ang), np.cos(woy_ang)]).astype(np.float32)
+
     base = np.column_stack([dow, dom, month, quarter, woy, is_weekend, is_month_start, is_month_end]).astype(np.float32)
-    return np.concatenate([base, hol_feats], axis=1).astype(np.float32)
+    return np.concatenate([base, hol_feats, fourier], axis=1).astype(np.float32)
 
 
 def _shift_right(arr: np.ndarray, k: int, fill: float = 0.0) -> np.ndarray:
@@ -118,7 +135,6 @@ def _window_sums_from_cumsum(cs: np.ndarray, w: int) -> np.ndarray:
 
 
 def _compute_causal_ewma(y: np.ndarray, alpha: float) -> np.ndarray:
-    """Strictly causal EWMA: e[:, t] = alpha * y[:, t-1] + (1 - alpha) * e[:, t-1], e[:, 0] = 0."""
     s_len, t_len = y.shape
     out = np.zeros((s_len, t_len), dtype=np.float32)
     one_m = np.float32(1.0 - alpha)
@@ -131,7 +147,6 @@ def _compute_causal_ewma(y: np.ndarray, alpha: float) -> np.ndarray:
 
 
 def _compute_causal_store_roll(store_total_y: np.ndarray, w: int) -> np.ndarray:
-    """Strictly causal rolling mean of store total demand using indices 0 .. t-1."""
     t_len = store_total_y.shape[0]
     s64 = store_total_y.astype(np.float64)
     cs = np.concatenate([[0.0], np.cumsum(s64)])
@@ -143,8 +158,41 @@ def _compute_causal_store_roll(store_total_y: np.ndarray, w: int) -> np.ndarray:
     return (wsum / denom).astype(np.float32)
 
 
+def _compute_causal_tier_rmean28(
+    y_full: np.ndarray,
+    unit_price_full: np.ndarray,
+    edges: tuple[float, float, float],
+) -> np.ndarray:
+    """Return (4, T) float32 causal 28-day rolling mean demand per price-quartile tier.
+
+    At column t, tier k holds the rolling mean over indices max(0, t-28)..t-1 of the
+    per-SKU average demand among SKUs belonging to tier k on each past day j.
+    Strictly causal (uses ONLY <= t - 1).
+    """
+    _, t_len = y_full.shape
+    tier_daily_mean = np.zeros((4, t_len), dtype=np.float64)
+    if t_len > 0:
+        edges_arr = np.asarray(edges, dtype=np.float32)
+        for t in range(t_len):
+            tiers = np.searchsorted(edges_arr, unit_price_full[:, t], side="right")  # 0..3
+            y_col = y_full[:, t].astype(np.float64)
+            cnt = np.bincount(tiers, minlength=4).astype(np.float64)
+            sm = np.bincount(tiers, weights=y_col, minlength=4)
+            tier_daily_mean[:, t] = np.where(cnt > 0.0, sm / np.maximum(cnt, 1.0), 0.0)
+
+    out = np.zeros((4, t_len), dtype=np.float32)
+    t_arange = np.arange(t_len, dtype=np.float64)
+    denom = np.clip(np.minimum(t_arange, 28.0), 1.0, None)
+    for k in range(4):
+        cs = np.concatenate([[0.0], np.cumsum(tier_daily_mean[k])])
+        wsum = cs[:t_len].copy()
+        if 28 < t_len:
+            wsum[28:] = cs[28:t_len] - cs[: t_len - 28]
+        out[k] = (wsum / denom).astype(np.float32)
+    return out
+
+
 def _compute_causal_dow_means(dates: np.ndarray, y: np.ndarray) -> np.ndarray:
-    """Return (S, T, 6) float32 where [s, t, d] is mean of y[s, :t] on days with dow == d (Mon..Sat)."""
     s_len, t_len = y.shape
     dows = pd.to_datetime(dates).dayofweek.to_numpy()
     out = np.zeros((s_len, t_len, 6), dtype=np.float32)
@@ -152,7 +200,7 @@ def _compute_causal_dow_means(dates: np.ndarray, y: np.ndarray) -> np.ndarray:
     zeros_col = np.zeros((s_len, 1), dtype=np.float64)
     for d in range(6):
         mask = (dows == d).astype(np.float64)
-        cnt_cs = np.concatenate([[0.0], np.cumsum(mask)])[:t_len]  # count strictly before t
+        cnt_cs = np.concatenate([[0.0], np.cumsum(mask)])[:t_len]
         sum_cs = np.concatenate([zeros_col, np.cumsum(y64 * mask[None, :], axis=1)], axis=1)[:, :t_len]
         mean_d = np.where(cnt_cs[None, :] > 0.0, sum_cs / np.maximum(cnt_cs[None, :], 1.0), 0.0)
         out[:, :, d] = mean_d.astype(np.float32)
@@ -167,9 +215,11 @@ def _populate_features(
     margin_pct: np.ndarray,
     start_idx: int,
     end_idx: int,
+    price_quartile_edges: tuple[float, float, float] = (0.0, 0.0, 0.0),
     store_total_y: np.ndarray | None = None,
+    tier_rmean28_table: np.ndarray | None = None,
 ) -> None:
-    """Compute strictly causal 64 base features for [start_idx, end_idx) into out_2d."""
+    """Compute strictly causal 70 base features for [start_idx, end_idx) into out_2d."""
     s_len, t_len = y.shape
     slice_t = end_idx - start_idx
     assert out_2d.shape == (s_len * slice_t, len(FEATURE_NAMES))
@@ -178,7 +228,7 @@ def _populate_features(
         out_2d[:, col_idx] = mat_st[:, start_idx:end_idx].reshape(-1)
 
     c = 0
-    # 1. Calendar + Vietnam holidays (11)
+    # 1. Calendar + Vietnam holidays + Fourier (15)
     cal = _calendar_matrix(dates)[start_idx:end_idx, :]
     for j in range(cal.shape[1]):
         out_2d[:, c] = np.tile(cal[:, j], s_len)
@@ -189,7 +239,7 @@ def _populate_features(
         _write_col(c, _shift_right(y, lag, fill=0.0))
         c += 1
 
-    # 3. Causal rolling stats on y.shift(1) via float64 cumsums (20)
+    # 3. Causal rolling stats on y.shift(1) (20)
     y64 = y.astype(np.float64)
     zeros_col = np.zeros((s_len, 1), dtype=np.float64)
     cs_y = np.concatenate([zeros_col, np.cumsum(y64, axis=1)], axis=1)
@@ -306,24 +356,39 @@ def _populate_features(
     _write_col(c + 2, tr_28_365)
     c += 3
 
-    # 9. Causal store-level cross-sectional context (3)
+    # 9. Causal store + peer-group price-tier context (5)
     st_tot = store_total_y if store_total_y is not None else y.sum(axis=0, dtype=np.float64)
     st_r7 = _compute_causal_store_roll(st_tot, 7)[start_idx:end_idx]
     st_r28_full = _compute_causal_store_roll(st_tot, 28)
     st_r28 = st_r28_full[start_idx:end_idx]
     sku_share = (rmean_cache[28] / (st_r28_full[None, :] + eps)).astype(np.float32)
+
+    tier_tbl = (
+        tier_rmean28_table
+        if tier_rmean28_table is not None
+        else _compute_causal_tier_rmean28(y, unit_price, price_quartile_edges)
+    )
+    edges_arr = np.asarray(price_quartile_edges, dtype=np.float32)
+    lag_tiers = np.searchsorted(edges_arr, p_lag1[:, start_idx:end_idx], side="right")
+    t_rel_cols = np.arange(start_idx, end_idx, dtype=np.int32)[None, :]
+    peer_r28_slice = tier_tbl[lag_tiers, t_rel_cols].astype(np.float32)
+    sku_vs_peer = np.clip(rmean_cache[28][:, start_idx:end_idx] / (peer_r28_slice + eps), 0.0, 20.0).astype(np.float32)
+
     out_2d[:, c] = np.tile(st_r7, s_len)
     out_2d[:, c + 1] = np.tile(st_r28, s_len)
     _write_col(c + 2, sku_share)
-    c += 3
+    out_2d[:, c + 3] = peer_r28_slice.reshape(-1)
+    out_2d[:, c + 4] = sku_vs_peer.reshape(-1)
+    c += 5
 
     assert c == len(FEATURE_NAMES)
 
 
 def build_feature_tensor(proc_panel: ProcessedPanel) -> np.ndarray:
-    """Build full 3D causal feature tensor (S, T, F_base) in float32 (for tests & small panels)."""
+    """Build full 3D causal feature tensor (S, T, 70) in float32 (for tests & small panels)."""
     s_len, t_len = proc_panel.n_skus, proc_panel.n_dates
     store_total_y = proc_panel.y.sum(axis=0, dtype=np.float64)
+    tier_tbl = _compute_causal_tier_rmean28(proc_panel.y, proc_panel.unit_price, proc_panel.price_quartile_edges)
     out_2d = np.empty((s_len * t_len, len(FEATURE_NAMES)), dtype=np.float32)
     _populate_features(
         out_2d,
@@ -333,7 +398,9 @@ def build_feature_tensor(proc_panel: ProcessedPanel) -> np.ndarray:
         proc_panel.margin_pct,
         0,
         t_len,
+        price_quartile_edges=proc_panel.price_quartile_edges,
         store_total_y=store_total_y,
+        tier_rmean28_table=tier_tbl,
     )
     return out_2d.reshape(s_len, t_len, len(FEATURE_NAMES))
 
@@ -345,7 +412,6 @@ def build_training_matrix(
     active_sku_mask: np.ndarray | None = None,
     sku_chunk_size: int = 1024,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Memory-efficient chunked training matrix builder for base 64 features."""
     if active_sku_mask is None:
         sku_idx = np.arange(proc_panel.n_skus, dtype=np.int32)
     else:
@@ -355,6 +421,9 @@ def build_training_matrix(
     n_rows = sku_idx.shape[0] * slice_t
     d_sub = proc_panel.dates[:end_idx]
     store_total_y = proc_panel.y[:, :end_idx].sum(axis=0, dtype=np.float64)
+    tier_tbl = _compute_causal_tier_rmean28(
+        proc_panel.y[:, :end_idx], proc_panel.unit_price[:, :end_idx], proc_panel.price_quartile_edges
+    )
 
     X = np.empty((n_rows, len(FEATURE_NAMES)), dtype=np.float32)
     y_target = np.empty(n_rows, dtype=np.float32)
@@ -369,7 +438,18 @@ def build_training_matrix(
         p_sub = proc_panel.unit_price[chunk_skus, :end_idx]
         m_sub = proc_panel.margin_pct[chunk_skus, :end_idx]
 
-        _populate_features(X[r0:r1, :], d_sub, y_sub, p_sub, m_sub, start_idx, end_idx, store_total_y=store_total_y)
+        _populate_features(
+            X[r0:r1, :],
+            d_sub,
+            y_sub,
+            p_sub,
+            m_sub,
+            start_idx,
+            end_idx,
+            price_quartile_edges=proc_panel.price_quartile_edges,
+            store_total_y=store_total_y,
+            tier_rmean28_table=tier_tbl,
+        )
         y_target[r0:r1] = y_sub[:, start_idx:end_idx].reshape(-1)
 
     np.nan_to_num(X, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
@@ -382,11 +462,11 @@ def build_direct_training_matrix(
     target_start_idx: int,
     target_end_idx: int,
     leads: tuple[int, ...] | list[int],
-    stride: int = 4,
+    stride: int = 6,
     active_sku_mask: np.ndarray | None = None,
     sku_chunk_size: int = 1024,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build chunked, strictly causal 67-feature Direct Multi-Horizon training pairs."""
+    """Build chunked, strictly causal 73-feature Direct Multi-Horizon training pairs."""
     leads_tuple = tuple(int(h) for h in leads)
     if not leads_tuple or min(leads_tuple) < 1:
         raise ValueError("All direct leads must be >= 1.")
@@ -420,6 +500,9 @@ def build_direct_training_matrix(
     d_sub = proc_panel.dates[:target_end_idx]
     slice_t = target_end_idx - slice_start
     store_total_y = proc_panel.y[:, :target_end_idx].sum(axis=0, dtype=np.float64)
+    tier_tbl = _compute_causal_tier_rmean28(
+        proc_panel.y[:, :target_end_idx], proc_panel.unit_price[:, :target_end_idx], proc_panel.price_quartile_edges
+    )
     eps = np.float32(1e-3)
 
     for c0 in range(0, n_skus_act, sku_chunk_size):
@@ -432,9 +515,20 @@ def build_direct_training_matrix(
         m_sub = proc_panel.margin_pct[chunk_skus, :target_end_idx]
 
         buf = np.empty((k * slice_t, n_feat_base), dtype=np.float32)
-        _populate_features(buf, d_sub, y_sub, p_sub, m_sub, slice_start, target_end_idx, store_total_y=store_total_y)
+        _populate_features(
+            buf,
+            d_sub,
+            y_sub,
+            p_sub,
+            m_sub,
+            slice_start,
+            target_end_idx,
+            price_quartile_edges=proc_panel.price_quartile_edges,
+            store_total_y=store_total_y,
+            tier_rmean28_table=tier_tbl,
+        )
         buf3 = buf.reshape(k, slice_t, n_feat_base)
-        dow_means = _compute_causal_dow_means(d_sub, y_sub)  # (k, target_end_idx, 6)
+        dow_means = _compute_causal_dow_means(d_sub, y_sub)
 
         row_base = c0 * n_pairs
         for p_idx, h in enumerate(leads_tuple):
@@ -500,6 +594,11 @@ def build_direct_eval_from_origin(
     store_tot_origin = np.concatenate(
         [proc_panel.y[:, :origin_end_idx].sum(axis=0, dtype=np.float64), [0.0]]
     )
+    tier_tbl_origin = _compute_causal_tier_rmean28(
+        np.concatenate([proc_panel.y[:, :origin_end_idx], np.zeros((proc_panel.n_skus, 1), dtype=np.float32)], axis=1),
+        np.concatenate([proc_panel.unit_price[:, :origin_end_idx], np.zeros((proc_panel.n_skus, 1), dtype=np.float32)], axis=1),
+        proc_panel.price_quartile_edges,
+    )
     eps = np.float32(1e-3)
 
     for c0 in range(0, n_skus_act, sku_chunk_size):
@@ -526,11 +625,13 @@ def build_direct_eval_from_origin(
             m_orig,
             origin_end_idx,
             origin_end_idx + 1,
+            price_quartile_edges=proc_panel.price_quartile_edges,
             store_total_y=store_tot_origin,
+            tier_rmean28_table=tier_tbl_origin,
         )
         hist_part = hist_slot[:, n_cal:]
         exp_mean = hist_slot[:, EXP_Y_MEAN_COL_IDX]
-        dow_means_orig = _compute_causal_dow_means(d_origin, y_orig)[:, origin_end_idx, :]  # (k, 6)
+        dow_means_orig = _compute_causal_dow_means(d_origin, y_orig)[:, origin_end_idx, :]
 
         row_base = c0 * n_h
         for j, offset in enumerate(rel_offsets):
@@ -554,12 +655,14 @@ def build_direct_eval_from_origin(
 
 @dataclass
 class RecursiveFeatureState:
-    """Fast O(S) causal state supporting all 64 base features."""
+    """Fast O(S) causal state supporting all 70 base features."""
 
     y_buf: np.ndarray
     price_buf: np.ndarray
     margin_buf: np.ndarray
     store_buf: np.ndarray
+    tier_daily_buf: np.ndarray  # float64, shape (4, K)
+    price_quartile_edges: tuple[float, float, float]
     last_price: np.ndarray
     last_margin: np.ndarray
     step_abs_idx: int
@@ -568,7 +671,7 @@ class RecursiveFeatureState:
     first_pos_idx: np.ndarray
     last_pos_idx: np.ndarray
     last_nz_qty: np.ndarray
-    ewma_state: np.ndarray  # float32, shape (len(EWMA_ALPHAS), S)
+    ewma_state: np.ndarray
     history_keep: int
 
     @classmethod
@@ -599,13 +702,25 @@ class RecursiveFeatureState:
                 cur = a * proc_panel.y[:, t] + om * cur
             ewma_state[ai] = cur
 
-        store_total = proc_panel.y.sum(axis=0, dtype=np.float64)
+        edges = proc_panel.price_quartile_edges
+        edges_arr = np.asarray(edges, dtype=np.float32)
         keep = min(history_keep, t_len)
+        tier_daily_buf = np.zeros((4, keep), dtype=np.float64)
+        for j, t in enumerate(range(t_len - keep, t_len)):
+            tiers = np.searchsorted(edges_arr, proc_panel.unit_price[:, t], side="right")
+            y_col = proc_panel.y[:, t].astype(np.float64)
+            cnt = np.bincount(tiers, minlength=4).astype(np.float64)
+            sm = np.bincount(tiers, weights=y_col, minlength=4)
+            tier_daily_buf[:, j] = np.where(cnt > 0.0, sm / np.maximum(cnt, 1.0), 0.0)
+
+        store_total = proc_panel.y.sum(axis=0, dtype=np.float64)
         return cls(
             y_buf=proc_panel.y[:, -keep:].astype(np.float32, copy=True),
             price_buf=proc_panel.unit_price[:, -keep:].astype(np.float32, copy=True),
             margin_buf=proc_panel.margin_pct[:, -keep:].astype(np.float32, copy=True),
             store_buf=store_total[-keep:].astype(np.float64, copy=True),
+            tier_daily_buf=tier_daily_buf,
+            price_quartile_edges=edges,
             last_price=proc_panel.unit_price[:, -1].astype(np.float32, copy=True),
             last_margin=proc_panel.margin_pct[:, -1].astype(np.float32, copy=True),
             step_abs_idx=int(t_len),
@@ -624,6 +739,8 @@ class RecursiveFeatureState:
             price_buf=self.price_buf.copy(),
             margin_buf=self.margin_buf.copy(),
             store_buf=self.store_buf.copy(),
+            tier_daily_buf=self.tier_daily_buf.copy(),
+            price_quartile_edges=self.price_quartile_edges,
             last_price=self.last_price.copy(),
             last_margin=self.last_margin.copy(),
             step_abs_idx=int(self.step_abs_idx),
@@ -722,10 +839,16 @@ class RecursiveFeatureState:
         eff_7 = min(7, k_len)
         st_r7 = float(self.store_buf[-eff_7:].mean())
         st_r28 = float(self.store_buf[-eff_28:].mean())
+        tier_r28 = self.tier_daily_buf[:, -eff_28:].mean(axis=1).astype(np.float32)
+        lag_tiers = np.searchsorted(np.asarray(self.price_quartile_edges, dtype=np.float32), p_lag1, side="right")
+        peer_r28 = tier_r28[lag_tiers]
+
         X[:, c] = st_r7
         X[:, c + 1] = st_r28
         X[:, c + 2] = (rmean_cache[28] / (np.float32(st_r28) + eps)).astype(np.float32)
-        c += 3
+        X[:, c + 3] = peer_r28
+        X[:, c + 4] = np.clip(rmean_cache[28] / (peer_r28 + eps), 0.0, 20.0).astype(np.float32)
+        c += 5
 
         assert c == len(FEATURE_NAMES)
         np.nan_to_num(X, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
@@ -737,6 +860,12 @@ class RecursiveFeatureState:
         self.price_buf = np.concatenate([self.price_buf, self.last_price[:, None]], axis=1)[:, -self.history_keep :]
         self.margin_buf = np.concatenate([self.margin_buf, self.last_margin[:, None]], axis=1)[:, -self.history_keep :]
         self.store_buf = np.concatenate([self.store_buf, [float(yp.astype(np.float64).sum())]])[-self.history_keep :]
+
+        tiers = np.searchsorted(np.asarray(self.price_quartile_edges, dtype=np.float32), self.last_price, side="right")
+        cnt = np.bincount(tiers, minlength=4).astype(np.float64)
+        sm = np.bincount(tiers, weights=yp.astype(np.float64), minlength=4)
+        new_tier_col = np.where(cnt > 0.0, sm / np.maximum(cnt, 1.0), 0.0)[:, None]
+        self.tier_daily_buf = np.concatenate([self.tier_daily_buf, new_tier_col], axis=1)[:, -self.history_keep :]
 
         for ai, (_, alpha) in enumerate(EWMA_ALPHAS):
             self.ewma_state[ai] = np.float32(alpha) * yp + np.float32(1.0 - alpha) * self.ewma_state[ai]
@@ -755,7 +884,7 @@ def extract_origin_history_and_dow(
     proc_panel: ProcessedPanel,
     history_keep: int = 400,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return frozen-origin (origin_hist [S, 53], origin_dow_means [S, 6]) strictly from proc_panel."""
+    """Return frozen-origin (origin_hist [S, 55], origin_dow_means [S, 6]) strictly from proc_panel."""
     state = RecursiveFeatureState.from_processed_panel(proc_panel, history_keep=history_keep)
     dummy_date = proc_panel.dates[-1] + np.timedelta64(1, "D")
     origin_hist = state.extract_step_features(dummy_date)[:, len(CALENDAR_FEATURES) :].copy()

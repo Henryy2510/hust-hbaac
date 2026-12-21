@@ -17,7 +17,7 @@ from src.metrics import (
     fast_wrmsse_on_flat_eval,
     parse_submission_id,
 )
-from src.models import LGBM2StageHurdle, XGBWrapper
+from src.models import LGBM2StageHurdle, LGBMResidualWrapper, XGBWrapper
 from src.preprocess import CausalPricePreprocessor
 
 
@@ -199,6 +199,32 @@ class TestParityAndMetrics(unittest.TestCase):
         px = xgbm.predict(X_val)
         self.assertEqual(px.shape, (100,))
         self.assertTrue(np.isfinite(px).all() and (px >= 0.0).all())
+
+    def test_residual_wrapper_smoke(self) -> None:
+        from src.features import DIRECT_FEATURE_NAMES
+        from src.models import compute_causal_anchor
+
+        rng = np.random.default_rng(29)
+        n_f = len(DIRECT_FEATURE_NAMES)
+        X_tr = np.abs(rng.standard_normal((240, n_f))).astype(np.float32)
+        X_val = np.abs(rng.standard_normal((80, n_f))).astype(np.float32)
+        anc_tr = compute_causal_anchor(X_tr)
+        anc_val = compute_causal_anchor(X_val)
+        y_tr = np.clip(anc_tr + 0.3 * X_tr[:, 0] - 0.1, 0.0, None).astype(np.float32)
+        y_val = np.clip(anc_val + 0.3 * X_val[:, 0] - 0.1, 0.0, None).astype(np.float32)
+        w_tr = np.ones(240, dtype=np.float32)
+        w_val = np.ones(80, dtype=np.float32)
+
+        dtr = lgb.Dataset(X_tr, label=y_tr - anc_tr, weight=w_tr, params={"feature_pre_filter": False}, free_raw_data=True).construct()
+        dva = lgb.Dataset(X_val, label=y_val - anc_val, weight=w_val, reference=dtr, params={"feature_pre_filter": False}, free_raw_data=True).construct()
+        res_m = LGBMResidualWrapper(
+            "res_l2",
+            {"n_estimators": 25, "learning_rate": 0.1, "num_leaves": 7, "min_child_samples": 5, "objective": "regression", "verbosity": -1},
+        ).fit_dataset(dtr, dval=dva, early_stopping_rounds=5)
+        pr = res_m.predict(X_val)
+        self.assertEqual(pr.shape, (80,))
+        self.assertTrue(np.isfinite(pr).all() and (pr >= 0.0).all())
+        self.assertGreater(len(res_m.feature_importance_gain()), 0)
 
     def test_chunked_training_matrix_matches_batch_tensor(self) -> None:
         rng = np.random.default_rng(77)

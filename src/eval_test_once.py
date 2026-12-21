@@ -28,8 +28,10 @@ from src.features import build_direct_training_matrix, extract_origin_history_an
 from src.metrics import build_wrmsse_artifacts, evaluate_calendar_predictions
 from src.models import (
     LGBM2StageHurdle,
+    LGBMResidualWrapper,
     LGBMWrapper,
     XGBWrapper,
+    compute_causal_anchor,
     direct_forecast_calendar_block,
     forecast_croston_sba,
     forecast_ewma,
@@ -175,9 +177,12 @@ def main() -> None:
         pos_dev = y_dev > 0.0
         lgb_ds_params = {"max_bin": max_bin, "feature_pre_filter": False}
 
-        need_lgb = any(candidates_map[n]["family"] in ("lgb", "hurdle") for n in ml_needed)
+        need_lgb = any(candidates_map[n]["family"] in ("lgb", "residual_lgb", "hurdle") for n in ml_needed)
+        need_residual = any(candidates_map[n]["family"] == "residual_lgb" for n in ml_needed)
         need_hurdle = any(candidates_map[n]["family"] == "hurdle" for n in ml_needed)
         need_xgb = any(candidates_map[n]["family"] == "xgb" for n in ml_needed)
+
+        anc_dev = compute_causal_anchor(X_dev) if need_residual else None
 
         # Phase A: XGBoost alone (free immediately before constructing LightGBM datasets)
         if need_xgb:
@@ -232,6 +237,23 @@ def main() -> None:
                     model, origin_hist, origin_dow_means, cal_dates, (d0, d1), art_dev.zero_weight_mask, sunday_closed, vn_hol_closed
                 )
                 del model
+
+            for name in ml_needed:
+                spec = candidates_map[name]
+                if spec["family"] != "residual_lgb":
+                    continue
+                w = weights_blk[name]
+                params = dict(protocol["residual_lgb_params"])
+                params["n_estimators"] = int(iters_map[blk_name][name])
+                params["objective"] = spec["objective"]
+                params["random_state"] = base_seed + int(spec.get("seed_offset", 0))
+                dtrain_lgb.set_label(y_dev - anc_dev)
+                print(f"[TEST Eval] Refitting {name} [{blk_name}] rounds={params['n_estimators']} weight={w:.4f}")
+                model_r = LGBMResidualWrapper(name, params).fit_dataset(dtrain_lgb)
+                pred_cal[:, d0:d1] += w * direct_forecast_calendar_block(
+                    model_r, origin_hist, origin_dow_means, cal_dates, (d0, d1), art_dev.zero_weight_mask, sunday_closed, vn_hol_closed
+                )
+                del model_r
 
             for name in ml_needed:
                 spec = candidates_map[name]

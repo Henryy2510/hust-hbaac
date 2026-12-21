@@ -84,3 +84,25 @@
   - `protocol_sha256`: `6f54bc9b1214b96121e1d557ec019582f622568bfb9537de2dec4458237e39ac`
 - **Note on v1 vs v2 comparison on `F2+F3`:** `v2` improved Fold 2 (`0.4828 -> 0.4794`), cut `active_scale` to `0.3720`, and halved peak RSS (`3,723 MB -> 1,865 MB`), while `F2+F3` mean (`0.5104`) sits `+0.0022` above v1 (`0.5081`) because v2 weights are regularized across 3 folds (including Tết Fold 1) and trained at low-RAM `stride=8/6`, `max_bin=63/127`.
 - **Open Risks / User Sign-Off Needed:** **HARD STOP GATE 3** — awaiting explicit user approval before running `eval_test_once.py --evaluate-test` (Phase 4) and generating `scripts/generate_submission.py`, `README.md`, and `report/report.pdf` (Phase 5).
+
+## Gate 3 (v2.1 Upgrade) — `inv_scale` + Residual L2 + 73 Features + Top-20 Gain Importance (2026-12-21)
+- **Upgrades Applied (DEV-only, zero holdout access):** `sample_weight_mode=inv_scale`, `LGBMResidualWrapper` around causal `0.6*rmean_28 + 0.4*ewma_015`, 4 Fourier harmonics + 2 causal price-quartile peer-tier features (`73` total), Top-20 LightGBM vs XGBoost gain importance (`outputs/tables/feature_importance_dev.csv`, `outputs/figures/feature_importance.png`).
+- **Tests Verified:** 16/16 `unittest` checks PASS (`0.421s`), including `price_quartile_edges_` corruption invariance and `LGBMResidualWrapper` smoke test.
+- **3-Fold DEV v2.1 CV Summary (`M5 Calendar WRMSSE`, lower is better):**
+  - `ensemble_slsqp_2block_anchors` (champion): **`0.495006`** (`fold1=0.4804`, `fold2=0.4664`, `fold3=0.5383`; `d1-28=0.4274`, `d29-56=0.4818`, `active_scale=0.3680`, **`F2+F3=0.5023`** — beats v1 `0.5081`, v2 `0.5104`, and every baseline!)
+  - `ensemble_slsqp_2block_ml`: `0.495644`
+  - `lgb_residual_l2`: `0.497779` (#1 single model!)
+  - `xgb_tweedie_115`: `0.501431`
+  - `lgb_extratrees_tweedie`: `0.501595`
+  - `lgb_tweedie_11`: `0.502754`
+  - `lgb_tweedie_12`: `0.503642`
+  - `baseline_ewma_015`: `0.513459`
+  - `baseline_moving_avg_28`: `0.514327`
+  - `baseline_croston_sba`: `0.567814`
+  - `baseline_seasonal_naive_7`: `0.651574`
+- **Frozen Protocol v2.1:** `outputs/tables/frozen_protocol.json`
+  - `SHORT (D1–28)`: `0.4337 lgb_residual_l2 + 0.4148 xgb_tweedie_115 + 0.0607 lgb_tweedie_11 + 0.0909 baseline_ewma_015`
+  - `LONG  (D29–56)`: `0.5030 xgb_tweedie_115 + 0.2859 lgb_residual_l2 + 0.2111 baseline_moving_avg_28`
+  - `protocol_sha256`: `3ef96e5b146c1400a07401c202c99077920240adebe3fb6d54abc9a93d0ee528`
+  - `runtime`: `wall=606.3s`, `max_fold_peak_rss=2076.1 MB`
+- **Open Risks / User Sign-Off Needed:** **HARD STOP GATE 3** — awaiting explicit user approval to run **Phase 4** (`eval_test_once.py --evaluate-test` once) + **Full WOW Phase 5** (Business Impact VND simulation, Error Analysis, CI, remove legacy `eda*.ipynb`, `scripts/generate_submission.py`, Staff-grade `README.md`, and `report/report.pdf`).

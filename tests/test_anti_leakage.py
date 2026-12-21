@@ -99,6 +99,7 @@ class TestAntiLeakage(unittest.TestCase):
         self.assertEqual(prep_clean.price_hi_, prep_corrupt.price_hi_)
         self.assertEqual(prep_clean.cost_lo_, prep_corrupt.cost_lo_)
         self.assertEqual(prep_clean.cost_hi_, prep_corrupt.cost_hi_)
+        self.assertEqual(prep_clean.price_quartile_edges_, prep_corrupt.price_quartile_edges_)
 
         feats_clean = build_feature_tensor(prep_clean.transform(panel.slice_dates(0, split_t)))
         feats_corrupt = build_feature_tensor(prep_corrupt.transform(panel_corrupt.slice_dates(0, split_t)))

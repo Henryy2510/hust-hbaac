@@ -1,7 +1,4 @@
-"""Phase 3 (v2, low-memory): DEV-only 3-fold 2-block multi-family direct pipeline.
-
-Runs each fold in an isolated subprocess with checkpointing in `work/cv_ckpt/` and
-sequential XGBoost -> free -> LightGBM dataset lifecycle to keep peak RSS low.
+"""Phase 3 (v2.1): DEV-only 3-fold 2-block multi-family pipeline with inv_scale, residual L2, Fourier, peer tiers, and gain importance.
 
 IRON LAW: This entrypoint MUST ONLY read `work/dev_panel.npz` and MUST hard-assert
 max_date <= dev_end. It contains zero code paths touching the locked holdout split.
@@ -48,9 +45,10 @@ from src.metrics import (
     fast_wrmsse_on_flat_eval,
 )
 from src.models import (
-    LGBM2StageHurdle,
+    LGBMResidualWrapper,
     LGBMWrapper,
     XGBWrapper,
+    compute_causal_anchor,
     direct_forecast_calendar_block,
     forecast_croston_sba,
     forecast_ewma,
@@ -129,7 +127,7 @@ def plot_cv_comparison(df_summary: pd.DataFrame, out_path: Path) -> None:
     bars = ax.barh(dfp["model"], dfp["mean_m5_calendar_wrmsse"], color=colors, alpha=0.9)
     ax.invert_yaxis()
     ax.set_xlabel("Mean 56-Day Direct Calendar M5-WRMSSE (lower is better)")
-    ax.set_title("DEV 3-Fold Rolling CV (2-Block Multi-Family + VN Holidays + WRMSSE Early Stopping)")
+    ax.set_title("DEV v2.1 3-Fold Rolling CV (inv_scale + Residual L2 + Fourier + Peer Tiers)")
     max_v = float(dfp["mean_m5_calendar_wrmsse"].max())
     for b, v in zip(bars, dfp["mean_m5_calendar_wrmsse"]):
         ax.text(v + max_v * 0.01, b.get_y() + b.get_height() / 2, f"{v:.4f}", va="center", fontsize=8.5)
@@ -139,11 +137,28 @@ def plot_cv_comparison(df_summary: pd.DataFrame, out_path: Path) -> None:
     plt.close(fig)
 
 
+def plot_feature_importance(df_imp: pd.DataFrame, out_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.rcParams.update({"axes.grid": True, "grid.alpha": 0.3, "figure.facecolor": "white"})
+    top = df_imp.head(20).iloc[::-1]
+    y = np.arange(len(top))
+    h = 0.38
+    fig, ax = plt.subplots(figsize=(10.5, 6.2), dpi=200)
+    ax.barh(y + h / 2, top["lgb_tweedie_11_gain"] * 100.0, height=h, color="#1f77b4", label="LightGBM Tweedie (p=1.1)")
+    ax.barh(y - h / 2, top["xgb_tweedie_115_gain"] * 100.0, height=h, color="#ff7f0e", label="XGBoost hist Tweedie (p=1.15)")
+    ax.set_yticks(y)
+    ax.set_yticklabels(top["feature"], fontsize=8.5)
+    ax.set_xlabel("Mean Normalized Gain Importance (%) — DEV 3-Fold x 2-Block")
+    ax.set_title("Top-20 Causal Feature Importances (LightGBM vs XGBoost Gain)")
+    ax.legend(fontsize=8.5, loc="lower right")
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+
 def run_single_fold(fold_name: str, cfg: dict[str, Any]) -> None:
     t_fold = time.perf_counter()
     folds = {str(f["name"]): f for f in cfg["split"]["dev_cv_folds"]}
-    if fold_name not in folds:
-        raise ValueError(f"Unknown fold {fold_name!r}; expected one of {list(folds)}")
     fold = folds[fold_name]
 
     panel_dev = load_dev_panel(cfg)  # hard-asserts max_date <= dev_end
@@ -152,7 +167,7 @@ def run_single_fold(fold_name: str, cfg: dict[str, Any]) -> None:
     val_end = np.datetime64(fold["val_end"], "D")
     assert panel_dev.dates.max() <= dev_end and val_end <= dev_end
 
-    print(f"\n=== [DEV CV {fold_name}] val={val_start}..{val_end} ===")
+    print(f"\n=== [DEV CV v2.1 {fold_name}] val={val_start}..{val_end} ===")
     fold_train = panel_dev.mask_dates(panel_dev.dates < val_start)
     cal_dates, y_val_cal, val_open_mask = build_calendar_target_matrix(panel_dev, val_start, val_end)
     n_skus_total = panel_dev.n_skus
@@ -237,6 +252,7 @@ def run_single_fold(fold_name: str, cfg: dict[str, Any]) -> None:
         unit_price=np.concatenate([proc_fit.unit_price, proc_es.unit_price], axis=1),
         unit_cost=np.concatenate([proc_fit.unit_cost, proc_es.unit_cost], axis=1),
         margin_pct=np.concatenate([proc_fit.margin_pct, proc_es.margin_pct], axis=1),
+        price_quartile_edges=prep_fit.price_quartile_edges_,
     )
     del proc_fit, proc_es, fit_panel, es_panel
     gc.collect()
@@ -245,6 +261,7 @@ def run_single_fold(fold_name: str, cfg: dict[str, Any]) -> None:
     for mname in ml_names:
         saved_preds[mname] = np.zeros((n_skus_total, 56), dtype=np.float32)
     best_iters_fold: dict[str, dict[str, Any]] = {blk: {} for blk in blocks_cfg}
+    imp_fold: dict[str, list[dict[str, float]]] = {"lgb_tweedie_11": [], "xgb_tweedie_115": []}
 
     for blk_name, bcfg in blocks_cfg.items():
         d0, d1 = int(bcfg["day_slice"][0]), int(bcfg["day_slice"][1])
@@ -259,20 +276,20 @@ def run_single_fold(fold_name: str, cfg: dict[str, Any]) -> None:
             proc_all_fold, fit_start, es_split_idx, leads, stride, active_fit_mask, sku_chunk_size=1024
         )
         sw_fit = rw_fit_all[sku_fit]
+        anc_fit = compute_causal_anchor(X_fit)
         X_es, y_es, sku_es = build_direct_eval_from_origin(
             proc_all_fold, es_split_idx, n_ft, active_fit_mask, sku_chunk_size=1024, es_slice=(es_s0, es_s1)
         )
         sw_es = rw_fit_all[sku_es]
+        anc_es = compute_causal_anchor(X_es)
         sku_es_local = sku_global_to_local[sku_es]
         n_fit_r, n_es_r = X_fit.shape[0], X_es.shape[0]
-        pos_fit = y_fit > 0.0
-        pos_es = y_es > 0.0
         print(
             f"  [block={blk_name} d{d0+1}-d{d1}] fit={n_fit_r:,}, es={n_es_r:,}, "
-            f"pos={int(pos_fit.sum()):,}, build={time.perf_counter()-t_blk:.1f}s"
+            f"feats={X_fit.shape[1]}, build={time.perf_counter()-t_blk:.1f}s"
         )
 
-        # ---- Phase A: XGBoost alone (build -> fit -> predict -> FREE before LightGBM) ----
+        # ---- Phase A: XGBoost alone (build -> fit -> importance -> predict -> FREE) ----
         for spec in candidates_cfg:
             if spec["family"] != "xgb":
                 continue
@@ -295,6 +312,8 @@ def run_single_fold(fold_name: str, cfg: dict[str, Any]) -> None:
             model_x = XGBWrapper(spec["name"], params).fit_dmatrix(
                 dtrain_xgb, dval=dval_xgb, custom_metric=_xgb_wrmsse_metric, early_stopping_rounds=es_rounds
             )
+            if spec["name"] == "xgb_tweedie_115":
+                imp_fold["xgb_tweedie_115"].append(model_x.feature_importance_gain())
             pred_blk = direct_forecast_calendar_block(
                 model_x, origin_hist, origin_dow_means, cal_dates, (d0, d1), art_fold.zero_weight_mask, sunday_closed, vn_hol_closed
             )
@@ -305,14 +324,8 @@ def run_single_fold(fold_name: str, cfg: dict[str, Any]) -> None:
             del dtrain_xgb, dval_xgb, model_x
             gc.collect()
 
-        # ---- Phase B: LightGBM datasets (immediately free raw float32 X_fit / X_es!) ----
+        # ---- Phase B: LightGBM datasets (immediately free raw X_fit / X_es!) ----
         lgb_ds_params = {"max_bin": max_bin, "feature_pre_filter": False}
-        dtrain_pos = lgb.Dataset(
-            X_fit[pos_fit], label=y_fit[pos_fit], weight=sw_fit[pos_fit], params=lgb_ds_params, free_raw_data=True
-        ).construct()
-        dval_pos = lgb.Dataset(
-            X_es[pos_es], label=y_es[pos_es], weight=sw_es[pos_es], reference=dtrain_pos, params=lgb_ds_params, free_raw_data=True
-        ).construct()
         dtrain_lgb = lgb.Dataset(X_fit, label=y_fit, weight=sw_fit, params=lgb_ds_params, free_raw_data=True).construct()
         dval_lgb = lgb.Dataset(X_es, label=y_es, weight=sw_es, reference=dtrain_lgb, params=lgb_ds_params, free_raw_data=True).construct()
         del X_fit, X_es, sku_fit, sku_es
@@ -340,6 +353,8 @@ def run_single_fold(fold_name: str, cfg: dict[str, Any]) -> None:
             model = LGBMWrapper(spec["name"], params).fit_dataset(
                 dtrain_lgb, dval=dval_lgb, feval=_lgb_wrmsse_feval, early_stopping_rounds=es_rounds
             )
+            if spec["name"] == "lgb_tweedie_11":
+                imp_fold["lgb_tweedie_11"].append(model.feature_importance_gain())
             pred_blk = direct_forecast_calendar_block(
                 model, origin_hist, origin_dow_means, cal_dates, (d0, d1), art_fold.zero_weight_mask, sunday_closed, vn_hol_closed
             )
@@ -349,28 +364,38 @@ def run_single_fold(fold_name: str, cfg: dict[str, Any]) -> None:
             print(f"    {spec['name']:26s} blk_WRMSSE={blk_w:.4f} iter={model.best_iteration_:4d} ({time.perf_counter()-t0:.1f}s)")
             del model
 
+        # ---- Phase C: Residual L2 around causal anchor (reuses exact same dtrain_lgb!) ----
         for spec in candidates_cfg:
-            if spec["family"] != "hurdle":
+            if spec["family"] != "residual_lgb":
                 continue
-            dtrain_lgb.set_label(pos_fit.astype(np.float32))
-            dval_lgb.set_label(pos_es.astype(np.float32))
+            dtrain_lgb.set_label(y_fit - anc_fit)
+            dval_lgb.set_label(y_es - anc_es)
+
+            def _lgb_res_feval(preds_delta: np.ndarray, dataset: lgb.Dataset) -> tuple[str, float, bool]:
+                return (
+                    "m5_wrmsse",
+                    fast_wrmsse_on_flat_eval(y_es, anc_es + preds_delta, sku_es_local, n_act, n_h_es, m5_scale_act, w_act),
+                    False,
+                )
+
+            params = dict(cfg["models"]["residual_lgb_params"])
+            params["objective"] = spec["objective"]
+            params["random_state"] = base_seed + int(spec.get("seed_offset", 0))
+
             t0 = time.perf_counter()
-            hurdle = LGBM2StageHurdle(
-                spec["name"], cfg["models"]["shared_lgb_params"], seed=base_seed + int(spec.get("seed_offset", 0))
-            ).fit_datasets(dtrain_lgb, dtrain_pos, dval_bin=dval_lgb, dval_pos=dval_pos, early_stopping_rounds=es_rounds)
+            model_r = LGBMResidualWrapper(spec["name"], params).fit_dataset(
+                dtrain_lgb, dval=dval_lgb, feval=_lgb_res_feval, early_stopping_rounds=es_rounds
+            )
             pred_blk = direct_forecast_calendar_block(
-                hurdle, origin_hist, origin_dow_means, cal_dates, (d0, d1), art_fold.zero_weight_mask, sunday_closed, vn_hol_closed
+                model_r, origin_hist, origin_dow_means, cal_dates, (d0, d1), art_fold.zero_weight_mask, sunday_closed, vn_hol_closed
             )
             saved_preds[spec["name"]][:, d0:d1] = pred_blk
-            best_iters_fold[blk_name][spec["name"]] = {
-                "clf": hurdle.clf_best_iter_,
-                "reg": hurdle.reg_best_iter_,
-            }
+            best_iters_fold[blk_name][spec["name"]] = model_r.best_iteration_
             blk_w = evaluate_calendar_predictions(y_val_cal[:, d0:d1], pred_blk, art_fold)["m5_calendar_wrmsse"]
-            print(f"    {spec['name']:26s} blk_WRMSSE={blk_w:.4f} iter=({hurdle.clf_best_iter_},{hurdle.reg_best_iter_}) ({time.perf_counter()-t0:.1f}s)")
-            del hurdle
+            print(f"    {spec['name']:26s} blk_WRMSSE={blk_w:.4f} iter={model_r.best_iteration_:4d} ({time.perf_counter()-t0:.1f}s)")
+            del model_r
 
-        del dtrain_lgb, dval_lgb, dtrain_pos, dval_pos, y_fit, y_es, sw_fit, sw_es, pos_fit, pos_es, sku_es_local
+        del dtrain_lgb, dval_lgb, y_fit, y_es, sw_fit, sw_es, anc_fit, anc_es, sku_es_local
         gc.collect()
 
     print(f"  -- Full 56-day ({int(val_open_mask.sum())} open days) --")
@@ -385,7 +410,7 @@ def run_single_fold(fold_name: str, cfg: dict[str, Any]) -> None:
     peak_rss_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
     wall_sec = time.perf_counter() - t_fold
 
-    ckpt_dir = resolve_path(cfg["paths"]["work_dir"]) / "cv_ckpt"
+    ckpt_dir = resolve_path(cfg["paths"]["work_dir"]) / "cv_ckpt_v21"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         ckpt_dir / f"{fold_name}.npz",
@@ -400,6 +425,7 @@ def run_single_fold(fold_name: str, cfg: dict[str, Any]) -> None:
         "fold": fold_name,
         "records": fold_records,
         "best_iters": best_iters_fold,
+        "feature_importance": imp_fold,
         "peak_rss_mb": round(peak_rss_mb, 1),
         "wall_sec": round(wall_sec, 1),
     }
@@ -408,7 +434,7 @@ def run_single_fold(fold_name: str, cfg: dict[str, Any]) -> None:
 
 
 def aggregate_and_freeze(cfg: dict[str, Any], total_wall_sec: float) -> None:
-    ckpt_dir = resolve_path(cfg["paths"]["work_dir"]) / "cv_ckpt"
+    ckpt_dir = resolve_path(cfg["paths"]["work_dir"]) / "cv_ckpt_v21"
     tables_dir = resolve_path(cfg["paths"]["outputs_dir"]) / "tables"
     fig_dir = resolve_path(cfg["paths"]["outputs_dir"]) / "figures"
     tables_dir.mkdir(parents=True, exist_ok=True)
@@ -425,9 +451,9 @@ def aggregate_and_freeze(cfg: dict[str, Any], total_wall_sec: float) -> None:
     fold_truths: list[np.ndarray] = []
     fold_artifacts: list[WrmsseArtifacts] = []
     fold_names: list[str] = []
-    best_iters_by_block: dict[str, dict[str, list[Any]]] = {
-        blk: {m: [] for m in ml_names} for blk in blocks_cfg
-    }
+    best_iters_by_block: dict[str, dict[str, list[Any]]] = {blk: {m: [] for m in ml_names} for blk in blocks_cfg}
+    lgb_imps: list[dict[str, float]] = []
+    xgb_imps: list[dict[str, float]] = []
     max_rss_mb = 0.0
 
     for fold in cfg["split"]["dev_cv_folds"]:
@@ -439,6 +465,8 @@ def aggregate_and_freeze(cfg: dict[str, Any], total_wall_sec: float) -> None:
         for blk in blocks_cfg:
             for m in ml_names:
                 best_iters_by_block[blk][m].append(meta["best_iters"][blk][m])
+        lgb_imps.extend(meta.get("feature_importance", {}).get("lgb_tweedie_11", []))
+        xgb_imps.extend(meta.get("feature_importance", {}).get("xgb_tweedie_115", []))
 
         with np.load(ckpt_dir / f"{fname}.npz", allow_pickle=False) as z:
             fold_truths.append(z["y_val_cal"].astype(np.float64))
@@ -456,6 +484,23 @@ def aggregate_and_freeze(cfg: dict[str, Any], total_wall_sec: float) -> None:
             for name in all_oof_names:
                 oof_preds[name].append(z[f"pred__{name}"].astype(np.float64))
 
+    # Aggregate DEV Top-20 Feature Importance (LightGBM + XGBoost normalized gain)
+    imp_rows = []
+    for f in DIRECT_FEATURE_NAMES:
+        lgb_v = float(np.mean([d.get(f, 0.0) for d in lgb_imps])) if lgb_imps else 0.0
+        xgb_v = float(np.mean([d.get(f, 0.0) for d in xgb_imps])) if xgb_imps else 0.0
+        imp_rows.append(
+            {
+                "feature": f,
+                "lgb_tweedie_11_gain": lgb_v,
+                "xgb_tweedie_115_gain": xgb_v,
+                "mean_gain": 0.5 * (lgb_v + xgb_v),
+            }
+        )
+    df_imp = pd.DataFrame(imp_rows).sort_values("mean_gain", ascending=False).reset_index(drop=True)
+    df_imp.to_csv(tables_dir / "feature_importance_dev.csv", index=False)
+    plot_feature_importance(df_imp, fig_dir / "feature_importance.png")
+
     w_ml_short = optimize_block_slsqp(ml_names, oof_preds, fold_truths, fold_artifacts, (0, 28))
     w_ml_long = optimize_block_slsqp(ml_names, oof_preds, fold_truths, fold_artifacts, (28, 56))
     w_anc_short = optimize_block_slsqp(all_oof_names, oof_preds, fold_truths, fold_artifacts, (0, 28))
@@ -465,7 +510,7 @@ def aggregate_and_freeze(cfg: dict[str, Any], total_wall_sec: float) -> None:
         ("ensemble_slsqp_2block_ml", ml_names, w_ml_short, w_ml_long),
         ("ensemble_slsqp_2block_anchors", all_oof_names, w_anc_short, w_anc_long),
     ]
-    print("\n[DEV 2-Block Blend Weights]")
+    print("\n[DEV v2.1 2-Block Blend Weights]")
     for ename, cnames, ws, wl in ens_specs:
         print(f"  {ename} SHORT:", {n: round(float(w), 4) for n, w in zip(cnames, ws) if w > 0})
         print(f"  {ename} LONG :", {n: round(float(w), 4) for n, w in zip(cnames, wl) if w > 0})
@@ -522,25 +567,18 @@ def aggregate_and_freeze(cfg: dict[str, Any], total_wall_sec: float) -> None:
         bw_short = {champion_name: 1.0}
         bw_long = {champion_name: 1.0}
 
-    frozen_iters: dict[str, dict[str, Any]] = {}
+    frozen_iters: dict[str, dict[str, int]] = {}
     for blk in blocks_cfg:
-        frozen_iters[blk] = {}
-        for m in ml_names:
-            vals = best_iters_by_block[blk][m]
-            if vals and isinstance(vals[0], dict):
-                frozen_iters[blk][m] = {
-                    "clf": max(1, int(round(float(np.mean([v["clf"] for v in vals]))))),
-                    "reg": max(1, int(round(float(np.mean([v["reg"] for v in vals]))))),
-                }
-            else:
-                frozen_iters[blk][m] = max(1, int(round(float(np.mean(vals)))))
+        frozen_iters[blk] = {
+            m: max(1, int(round(float(np.mean(best_iters_by_block[blk][m]))))) for m in ml_names
+        }
 
     lo_q, hi_q = cfg["pipeline"]["outlier_quantiles"]
     protocol: dict[str, Any] = {
-        "protocol_version": "2.0",
+        "protocol_version": "2.1",
         "frozen_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "seed": int(cfg["pipeline"]["seed"]),
-        "forecast_strategy": "direct_2block_multi_family",
+        "forecast_strategy": str(cfg["pipeline"]["forecast_strategy"]),
         "split": {
             "dev_end": cfg["split"]["dev_end"],
             "purge_days": int(cfg["split"]["purge_days"]),
@@ -561,10 +599,11 @@ def aggregate_and_freeze(cfg: dict[str, Any], total_wall_sec: float) -> None:
         "blocks": blocks_cfg,
         "candidate_models": candidates_cfg,
         "shared_lgb_params": cfg["models"]["shared_lgb_params"],
+        "residual_lgb_params": cfg["models"]["residual_lgb_params"],
         "shared_xgb_params": cfg["models"]["shared_xgb_params"],
         "best_iterations_by_block": frozen_iters,
         "champion_model": champion_name,
-        "champion_selection_metric": "DEV 3-fold mean 56-day M5 Calendar WRMSSE (2-block direct)",
+        "champion_selection_metric": "DEV 3-fold mean 56-day M5 Calendar WRMSSE (v2.1 2-block direct)",
         "blend_weights_short": bw_short,
         "blend_weights_long": bw_long,
         "dev_cv_summary": {
@@ -578,6 +617,7 @@ def aggregate_and_freeze(cfg: dict[str, Any], total_wall_sec: float) -> None:
             "best_baseline_3fold_mean_m5_wrmsse": float(
                 df_summary[df_summary["model"].str.startswith("baseline_")].iloc[0]["mean_m5_calendar_wrmsse"]
             ),
+            "v2_champion_3fold_m5_wrmsse": 0.501837,
             "v1_comparable_champion_f23_m5_wrmsse": 0.508144,
         },
         "runtime": {
@@ -590,9 +630,9 @@ def aggregate_and_freeze(cfg: dict[str, Any], total_wall_sec: float) -> None:
     proto_path = resolve_path(cfg["paths"]["frozen_protocol"])
     proto_path.write_text(json.dumps(protocol, indent=2), encoding="utf-8")
 
-    print("\n=== DEV 3-Fold CV Summary ===")
+    print("\n=== DEV v2.1 3-Fold CV Summary ===")
     print(df_summary.to_string(index=False))
-    print(f"\n[Freeze v2] Saved {proto_path} (sha256={protocol['protocol_sha256'][:16]}...)")
+    print(f"\n[Freeze v2.1] Saved {proto_path} (sha256={protocol['protocol_sha256'][:16]}...)")
     print(f"[Runtime] wall={total_wall_sec:.1f}s, max_fold_peak_rss={max_rss_mb:.1f} MB")
 
 
@@ -608,7 +648,7 @@ def main() -> None:
         return
 
     t0 = time.perf_counter()
-    ckpt_dir = resolve_path(cfg["paths"]["work_dir"]) / "cv_ckpt"
+    ckpt_dir = resolve_path(cfg["paths"]["work_dir"]) / "cv_ckpt_v21"
     for fold in cfg["split"]["dev_cv_folds"]:
         fname = str(fold["name"])
         if not args.force and (ckpt_dir / f"{fname}.npz").exists() and (ckpt_dir / f"{fname}.json").exists():
