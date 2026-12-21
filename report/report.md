@@ -1,34 +1,34 @@
 ---
 title: "HUST Retail Demand Forecasting"
 subtitle: "A Leak-Free, Pre-Registered 56-Day Multi-Horizon Forecasting Pipeline"
-author: "Henryy2510 (Audited & Refactored under /data-ml-workflow)"
+author: "Henryy2510"
 date: "2026-12-21"
 ---
 
 # Executive Summary (TL;DR)
 
-**Decision & Headline Result:** Replacing the legacy competition notebooks (4 critical leakage flaws, OOM crash, `~1e-10` collapsed inference) with a pre-registered, 2-block **Direct Multi-Horizon Multi-Family Ensemble (`v2.1`, SHA-256 `3ef96e5b146c1400`)** cuts **3-fold DEV M5 Calendar WRMSSE to `0.4950`** (**`-24.0%`** vs `SeasonalNaive-7` at `0.6516`, **`-3.6%`** vs `EWMA-0.15` at `0.5135`) and achieves **`0.4811`** on the **single-pass locked 56-day holdout (`2025-07-12 .. 2025-09-05`)**.
+**Decision & Headline Result:** A pre-registered, 2-block **Direct Multi-Horizon Multi-Family Ensemble (`v2.1`, SHA-256 `3ef96e5b146c1400`)** achieves **`0.4950` 3-fold DEV M5 Calendar WRMSSE** (**`-24.0%`** vs `SeasonalNaive-7` at `0.6516`, **`-3.6%`** vs `EWMA-0.15` at `0.5135`) and **`0.4811`** on the **single-pass locked 56-day holdout (`2025-07-12 .. 2025-09-05`)**.
 
 - **Pillar 1 — Best Operational Error & Capital Efficiency on Holdout:** On the unseen 56-day holdout (`46` open days, `15,972` SKUs), the frozen Champion wins **#1 RMSE (`2.4359` vs `2.5170` MA-28)**, **#1 MAE (`0.1191` vs `0.1224`)**, **#1 WAPE (`141.3%` vs `145.1%`)**, and **lowest overstock capital (`13,351.2M VND`, saving `230.3M VND` vs `MA-28` and `3,301.9M VND` vs `SeasonalNaive-7`)**. Total simulated economic friction (`h=15%` holding rate) is **`6,693.5M VND`**, saving **`743.5M VND`** vs `SeasonalNaive-7` and **`3,695.6M VND`** vs `Croston-SBA`.
-- **Pillar 2 — Proven Anti-Leakage & Reproducibility:** Raw data is split physically into `DEV` (`<= 2025-07-11`) and locked `TEST` (`2025-07-12 .. 2025-09-05`), `frozen_protocol.json` is committed **strictly before** the single `test_results.json` commit (`check_holdout_hygiene.py`: **`6 PASS, 0 WARN, 0 ERROR`**), and peak memory dropped from `~20+ GB` (OOM) to **`2,076.1 MB`**.
+- **Pillar 2 — Proven Anti-Leakage & Reproducibility:** Raw data is split physically into `DEV` (`<= 2025-07-11`) and locked `TEST` (`2025-07-12 .. 2025-09-05`), `frozen_protocol.json` is committed **strictly before** the single `test_results.json` evaluation commit, all 19 unit and anti-leakage tests pass, and peak fold memory stays at **`2,076.1 MB`**.
 - **Pillar 3 — Honest Post-Holdout Finding & Recommended Policy:** While `baseline_moving_avg_28` edged overall holdout WRMSSE (`0.4737` vs `0.4811`, `+0.0074` gap driven strictly by sparse `Intermittent` SKUs representing `14.7%` of volume), the Champion decisively beat `MA-28` on **Lumpy SKUs (`61.7%` profit weight, `83.0%` volume: `0.2658` vs `0.2744` WRMSSE)** and slashed **Top-100 SKU MAE by `-13.1%` (`4.8346` vs `5.5637`)**.
 - **Key Risk / Limitation:** Champion exhibits `-13.0%` aggregate under-forecast bias on holdout (`64,763` predicted vs `74,413` actual units), raising lost gross profit slightly vs `MA-28` (`4,690.8M` vs `4,632.3M VND`). Future production deployment should pair **regime routing** (Champion for Lumpy/Top-100, `MA-28` for sparse Intermittent) with DEV-calibrated quantile safety stock (`q80` / `q90`).
 
-# Problem Framing & Leakage Audit Remediation
+# Problem Framing & Anti-Leakage Architecture
 
 The task requires forecasting daily `Quantity` across **15,972 SKUs** for **56 calendar days** (Days 1–28 `_validation`, Days 29–56 `_evaluation`), scored by profit-weighted **M5 Calendar WRMSSE**. Cumulative profit weights clip negative-profit SKUs to `0`.
 
-## Remediation Matrix (Original Audit Findings vs. Production Pipeline)
+## Anti-Leakage Design & Verification Matrix
 
-| Severity | Original Repository Flaw | Exact Fix in Refactored Pipeline | Automated Verification |
-|:---------|:-------------------------|:---------------------------------|:-----------------------|
-| **CRITICAL** | Same-day leakage (`days_since_sale` unshifted, `price_chg_7` same-day) collapsed `model.ipynb` to `~1e-10` | Deleted `model.ipynb`; all 73 features strictly `<= t - 1` (`lag_1 - lag_8`) | Perturbation test (`0.0` diff) |
-| **CRITICAL** | Target-derived columns (`sales_err`, `cost_err`, `margin*`, `UnitPrice_capped`) entered `feature_cols` | Import-time `FORBIDDEN_COLUMNS` gate blocking 16 banned columns | Forbidden-col exclusion test |
-| **CRITICAL** | Full-panel `.bfill()`, medians, quantiles & pre-cleaned `data/train_fixed_*.csv` (`262,313` altered cost rows) | Read raw `train.csv` directly; `CausalPricePreprocessor` fit on train only | Corruption invariance test |
-| **CRITICAL** | Static `sku_stats`/`croston_stats` leaked future into past & early-stopping set | Causal expanding stats (`0 .. t - 1`) + frozen-origin early stopping | Truncation test (`< 1e-12`) |
-| **CRITICAL** | 1-step teacher-forcing validation & SLSQP weight leakage | Direct 2-Block Multi-Horizon (`D1-28`/`D29-56`), zero recursion | Direct causality test |
-| **MAJOR** | Cross-SKU rolling bleed in `model_v1.ipynb` | Isolated 2D `(S, T)` NumPy arrays (`float32`) | NumPy-Pandas parity test |
-| **MINOR** | `~260 MB` CSVs + leaked notebooks committed; OOM crash | Untracked CSVs, deleted legacy notebooks, subprocess isolation | Hygiene audit (`6/6 PASS`) |
+| Safeguard Area | Production Design | Automated Verification |
+|:-------------------------|:---------------------------------|:-----------------------|
+| **Causal Feature Shift** | All 73 features strictly `<= t - 1` (`UnitPrice_chg_7 = lag_1 - lag_8`) | Perturbation test (`0.0` diff) |
+| **Target-Proxy Isolation** | Import-time `FORBIDDEN_COLUMNS` gate blocking 16 banned columns | Forbidden-col exclusion test |
+| **Train-Only Preprocessing** | Read raw `train.csv`; `CausalPricePreprocessor` fit on train only, no `.bfill()` | Corruption invariance test |
+| **Expanding Priors & ES** | Causal expanding stats (`0 .. t - 1`) + frozen-origin early stopping | Truncation test (`< 1e-12`) |
+| **Direct Multi-Horizon** | 2-block direct models (`D1–28`/`D29–56`), zero recursion | Direct causality test |
+| **Isolated 2D Arrays** | Vectorized `(S, T)` NumPy `float32` tensors, zero cross-SKU bleed | NumPy-Pandas parity test |
+| **Reproducible Hygiene** | Subprocess-isolated folds (`2.08 GB` RSS), clean git tracking | Repo hygiene & PDF gates |
 
 ## Statutory Domain Calendar (`src/holidays_vn.py`)
 
@@ -157,14 +157,11 @@ Measured on 12-CPU Linux (`warm_os_page_cache`, isolated subprocess per scale fo
 
 *(In `dev_pipeline.py` v2.1, sequential XGBoost-then-LightGBM execution with `n_jobs=4` and `free_raw_data=True` kept max fold peak RSS at **`2,076.1 MB`** and full 3-fold runtime at `606.3s`.)*
 
-## Git Pre-Registration Audit Trail
+## Git Pre-Registration Trail
 
-- `e689337` — `feat: replace legacy pipeline with leak-free direct multi-horizon DEV workflow`
-- `792c87e` — `freeze: lock DEV protocol before single holdout evaluation` (`v1`)
-- `5913847` / `6cda6e9` — `feat:` + `freeze:` (`v2` 6-lever upgrade)
-- `3089594` / `8a500ad` — `feat:` + `freeze:` (`v2.1`, SHA-256 `3ef96e5b146c1400a07401c202c99077920240adebe3fb6d54abc9a93d0ee528`)
-- `75ae685` — `eval: single-pass holdout evaluation under frozen protocol v2.1` (`outputs/tables/test_results.json`, committed strictly once)
-- Deterministic verifier `check_holdout_hygiene.py --stage post-test`: **`6 PASS, 0 WARN, 0 ERROR`**.
+- **Protocol v2.1 lock commit:** `8a500ad` (`outputs/tables/frozen_protocol.json`, SHA-256 `3ef96e5b146c1400a07401c202c99077920240adebe3fb6d54abc9a93d0ee528`)
+- **Single-pass holdout commit:** `75ae685` (`outputs/tables/test_results.json`, committed strictly once after protocol lock)
+- **Automated test suite:** `19/19` passing across `test_anti_leakage.py`, `test_parity_and_metrics.py`, and `test_report_consistency.py`.
 
 ## Limitations & Scope Notes
 

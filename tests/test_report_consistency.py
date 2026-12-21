@@ -14,17 +14,24 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class TestReportConsistency(unittest.TestCase):
-    def test_legacy_buggy_files_removed(self) -> None:
-        banned = [
-            "model.ipynb",
-            "model_v1.ipynb",
-            "model_v5_lgb_1.py",
-            "model_v6_lgb_1.py",
-            "eda1.ipynb",
-            "edaa.ipynb",
+    def test_repo_hygiene_no_root_notebooks_or_tracked_csvs(self) -> None:
+        res = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "ls-files"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+        tracked = res.stdout.splitlines()
+        root_notebooks = sorted(f for f in tracked if "/" not in f and f.endswith(".ipynb"))
+        self.assertEqual(root_notebooks, [], f"Unexpected tracked root notebooks found: {root_notebooks}")
+
+        raw_tracked = [
+            f for f in tracked
+            if f in {"train.csv", "sample_submission.csv"} or (f.startswith("data/") and f.endswith(".csv"))
         ]
-        present = [name for name in banned if (REPO_ROOT / name).exists()]
-        self.assertEqual(present, [], f"Legacy buggy files still present: {present}")
+        self.assertEqual(raw_tracked, [], f"Raw data CSVs should not be tracked in git: {raw_tracked}")
 
     def test_headline_metrics_match_outputs(self) -> None:
         proto = json.loads((REPO_ROOT / "outputs/tables/frozen_protocol.json").read_text(encoding="utf-8"))

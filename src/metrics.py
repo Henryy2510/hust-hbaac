@@ -56,7 +56,7 @@ def _compute_m5_calendar_scale(dates: np.ndarray, y: np.ndarray) -> np.ndarray:
 
 
 def _compute_active_scale(y: np.ndarray) -> np.ndarray:
-    """Legacy v6-comparable scale computed over positive-sale days only."""
+    """Diagnostic scale computed over positive-sale days only."""
     n_skus = y.shape[0]
     scale = np.ones(n_skus, dtype=np.float64)
     y64 = y.astype(np.float64)

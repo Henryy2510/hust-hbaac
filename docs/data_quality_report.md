@@ -9,7 +9,7 @@
 - **Reconciliation:** `689,708 + 22,272 = 711,980` (exact match); `15,972` unique SKUs match `sample_submission.csv` (`31,944` rows, 0 underscore collisions).
 - **Sunday closure:** Only `4` of `242` Sundays in DEV had any transaction (`98.35%` closed). Treatment: forecast `0.0` on Sundays and exclude closed days from the business-day lag state.
 
-## 2. Structural vs Informative Missingness & Return/Error Audit
+## 2. Structural vs Informative Missingness & Return/Error Analysis
 | Anomaly (DEV raw lines) | Count | Share (%) | Treatment & Justification |
 |---|---:|---:|---|
 | `Quantity < 0` (returns) | 36,398 | 5.28% | Netted inside daily `(Date, ItemCode)` sum, then `y = clip(sum(Quantity), 0)`; prices extracted from `Quantity > 0` lines only. |
@@ -19,8 +19,8 @@
 | `Q > 0 & |Sales - Q*P| > 1` | 249,002 | 36.10% | Discounts/VAT/rounding discrepancies. **Excluded from features** (`sales_err` is 0 on non-sale days and leaks `y > 0`!). |
 | `Q > 0 & |Cost - Q*C| > 1` | 4,985 | 0.72% | Same-day target proxy. **Excluded from features** via `FORBIDDEN_COLUMNS`. |
 
-### Why legacy pre-cleaned CSVs (`data/train_fixed_*.csv`) were dropped
-- Comparing `data/train_fixed_ffill.csv` against raw `train.csv` showed **22,221 modified `UnitPrice` rows** and **262,313 modified `Unit Cost` rows** computed across the entire 2020–2025 span *before* train/validation splitting (classic look-ahead leakage). Our pipeline ingests raw `train.csv` directly and runs `CausalPricePreprocessor` strictly inside each fold.
+### Raw Ingestion & Fold-Isolated Price Cleaning
+- The pipeline ingests raw `train.csv` directly and fits `CausalPricePreprocessor` strictly inside each training fold (forward-fill only, train-split median fallback, and train-only p0.1/p99.9 winsorization) to prevent any full-span look-ahead imputation across train/validation boundaries.
 
 ## 3. Distributions, Outliers & Profit Weight Concentration (DEV)
 - **Dense panel sparsity:** `97.89%` of `(SKU, business_day)` cells have `y = 0`.

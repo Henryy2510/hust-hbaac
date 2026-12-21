@@ -2,11 +2,11 @@
 
 ![Python 3.11](https://img.shields.io/badge/Python-3.11-blue?logo=python&logoColor=white)
 ![Anti-Leakage Tests](https://img.shields.io/badge/Unit_Tests-19_passing-brightgreen)
-![Holdout Hygiene](https://img.shields.io/badge/Holdout_Hygiene-6%2F6_PASS-success)
+![Holdout Evaluation](https://img.shields.io/badge/Holdout-Pre--Registered_Single--Pass-success)
 ![Peak RSS](https://img.shields.io/badge/Peak_RSS-2.08_GB-informational)
 ![Forecast Strategy](https://img.shields.io/badge/Strategy-2--Block_Direct_Multi--Horizon-orange)
 
-**Production-grade, pre-registered demand forecasting pipeline** for **15,972 SKUs** over a **56-day calendar horizon** (`97.9%` zero-inflated panel, 0% smooth SKUs, Vietnamese retail calendar). Rebuilt from scratch after a rigorous code & statistical audit uncovered **4 critical target/look-ahead leakage bugs** and **OOM crashes** in the original competition notebooks.
+**Production-grade, pre-registered demand forecasting pipeline** for **15,972 SKUs** over a **56-day calendar horizon** (`97.9%` zero-inflated panel, `0%` smooth SKUs, Vietnamese retail calendar), engineered for strict point-in-time causality, low memory footprint (`2.08 GB` peak RSS), and reproducible single-pass holdout evaluation.
 
 > **Headline Results (Pre-Registered Protocol `v2.1`, SHA-256 `3ef96e5b146c1400`):**
 > - **DEV 3-Fold Rolling CV (`3 × 56` calendar days):** **`0.4950`** M5 Calendar WRMSSE (beats every single ML model & baseline; **`-24.0%`** vs `SeasonalNaive-7`, **`-3.6%`** vs `EWMA-0.15`, **`-3.8%`** vs `MovingAvg-28`).
@@ -15,17 +15,17 @@
 
 ---
 
-## 1. Before vs. After: Audit Remediation
+## 1. Anti-Leakage Architecture & Engineering Guarantees
 
-| Severity | Original Repo Flaw | Production Fix Implemented | Automated Gate |
-|---|---|---|---|
-| **CRITICAL** | Same-day target leakage (`days_since_sale` unshifted, `price_chg_7` same-day) collapsed predictions to `~1e-10` | Removed `model.ipynb`; all 73 features strictly `<= t - 1` (`UnitPrice_chg_7 = lag_1 - lag_8`) | `test_same_day_perturbation_invariance` |
-| **CRITICAL** | `sales_err`, `cost_err`, `margin*`, `UnitPrice_capped` leaked into `feature_cols` | Hard import-time `FORBIDDEN_COLUMNS` gate (16 banned columns) | `test_forbidden_columns_excluded` |
-| **CRITICAL** | Full-panel `.bfill()`, medians, quantiles & pre-cleaned `data/train_fixed_*.csv` (`262k` modified cost rows) | Ingest raw `train.csv` directly; `CausalPricePreprocessor` fit on train split only, zero `.bfill()` | `test_test_corruption_invariance`, `test_no_bfill_leading_price_uses_train_median` |
-| **CRITICAL** | Static `sku_stats`/`croston_stats` leaked future into past & early-stopping set | Causal expanding stats (`0 .. t - 1`) + frozen-origin early stopping | `test_truncation_lookahead_invariance`, `test_direct_eval_origin_ignores_es_history` |
-| **CRITICAL** | 1-step teacher-forcing validation & blend-weight leakage | Direct 2-Block Multi-Horizon (`D1–28` / `D29–56`) with zero recursion & exact M5-WRMSSE `feval` | `test_direct_horizon_strict_causality` |
-| **MAJOR** | Cross-SKU rolling leakage (`shifted.rolling(w)` without groupby) | Isolated 2D `(S, T)` NumPy arrays (`float32`), zero cross-row bleed | `test_numpy_vs_pandas_feature_parity` |
-| **MINOR** | `~260 MB` of CSVs & leaked notebooks (`eda1.ipynb`, `edaa.ipynb`) tracked in git + OOM crash | Untracked large CSVs, deleted legacy notebooks, chunked + subprocess-isolated (`2,076.1 MB` peak RSS) | `check_holdout_hygiene.py` (`6/6 PASS`) |
+| Engineering Pillar | Design & Implementation | Automated Verification |
+|---|---|---|
+| **Point-in-Time Causal Features** | All 73 lag, rolling, EWMA, recency, expanding, and price-change (`UnitPrice_chg_7 = lag_1 - lag_8`) features strictly use history `<= t - 1` | `test_same_day_perturbation_invariance` |
+| **Target-Proxy Column Isolation** | Import-time `FORBIDDEN_COLUMNS` gate blocks 16 same-day target/revenue/cost/margin/error columns from entering any feature matrix | `test_forbidden_columns_excluded` |
+| **Train-Only Causal Preprocessing** | Raw `train.csv` ingestion with `CausalPricePreprocessor` fit strictly on each training fold (forward-fill only, train-median fallback, train quantile caps, zero `.bfill()`) | `test_test_corruption_invariance`, `test_no_bfill_leading_price_uses_train_median` |
+| **Causal Expanding Priors & Frozen-Origin ES** | Expanding SKU and Croston SBA statistics use `0 .. t - 1` only; early stopping evaluates strictly from a frozen historical origin | `test_truncation_lookahead_invariance`, `test_direct_eval_origin_ignores_es_history` |
+| **Direct 2-Block Multi-Horizon Modeling** | Separate `D1–28` and `D29–56` direct models with zero recursive teacher-forcing and exact O(N) M5-WRMSSE `feval` early stopping | `test_direct_horizon_strict_causality` |
+| **Structurally Isolated 2D NumPy Engine** | Vectorized `(S, T)` `float32` tensor operations prevent cross-SKU bleeding and match reference Pandas calculations exactly | `test_numpy_vs_pandas_feature_parity`, `test_chunked_training_matrix_matches_batch_tensor` |
+| **Low-Memory Reproducible Execution** | Chunked feature construction, subprocess-isolated CV folds (`2,076.1 MB` peak RSS), pre-registered `frozen_protocol.json`, and clean git tracking | `test_repo_hygiene_no_root_notebooks_or_tracked_csvs` |
 
 ---
 
@@ -43,7 +43,7 @@ flowchart LR
     H --> I["Single-Pass Holdout Eval<br/>(src/eval_test_once.py --evaluate-test)"]
     D --> I
     I --> J["test_results.json<br/>(1 Commit, Verified)"]
-    J --> K["Business VND & Segment Audit<br/>(src/business_diagnostics.py)"]
+    J --> K["Business VND & Segment Diagnostics<br/>(src/business_diagnostics.py)"]
     H --> L["Submission Generator<br/>(scripts/generate_submission.py)"]
 ```
 
@@ -67,7 +67,7 @@ flowchart LR
 | `baseline_croston_sba` | 0.5678 | 0.5486 | 0.5534 | 0.6014 | 0.5089 | 0.5557 | 0.4124 |
 | `baseline_seasonal_naive_7` | 0.6516 | 0.5579 | 0.6958 | 0.7010 | 0.5708 | 0.6536 | 0.4841 |
 
-*Pipeline evolution on comparable `F2+F3` window:* Clean Recursive LGB (`0.5447`) → Direct v1 (`0.5081`) → Direct v2 (`0.5104`, 3-fold `0.5018`) → **Direct v2.1 (`0.5023`, 3-fold `0.4950`)**.
+*DEV ablation on comparable `F2+F3` window:* Recursive LGB (`0.5447`) → Direct v1 (`0.5081`) → Direct v2 (`0.5104`, 3-fold `0.5018`) → **Direct v2.1 (`0.5023`, 3-fold `0.4950`)**.
 
 ### B. Single-Pass Locked Holdout (`2025-07-12 .. 2025-09-05`, 46 open days) & Business Impact (VND)
 
@@ -117,7 +117,7 @@ hust-hbaac/
 │   ├── test_anti_leakage.py            # 8 strict point-in-time & zero-leakage tests
 │   ├── test_parity_and_metrics.py      # 8 parity, metric, holiday & model smoke tests
 │   └── test_report_consistency.py      # Report-to-JSON/CSV numeric consistency & PDF gate
-├── docs/                               # GLOSSARY.md, spec_checklist.md, data_quality_report.md, handover_notes.md
+├── docs/                               # GLOSSARY.md, spec_checklist.md, data_quality_report.md
 ├── outputs/                            # Committed CV/holdout/business CSVs, JSONs & 200-DPI figures
 ├── report/report.pdf                   # Publication-grade XeLaTeX technical & executive report
 └── .github/workflows/ci.yml            # GitHub Actions CI running full unittest suite

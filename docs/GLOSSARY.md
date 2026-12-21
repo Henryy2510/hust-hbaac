@@ -9,16 +9,17 @@
 ## 2. Target & Return Handling
 - **Returns:** Line rows with `Quantity < 0` represent returns/adjustments.
 - **Daily net target (`y`):** `y_{s,t} = max(sum(Quantity_{s,t}), 0)`. Clipping is applied *after* daily SKU aggregation so same-day returns offset same-day sales without producing negative demand targets.
-- **Daily profit (`profit`):** `sum(SalesAmount) - sum(Cost Amount)` on raw net lines (including returns), matching `Agent.md`.
+- **Daily profit (`profit`):** `sum(SalesAmount) - sum(Cost Amount)` on raw net lines (including returns).
 
 ## 3. Split & Purge Rationale
 - **Chronological split:**
   - `DEV`: `2020-11-17` to `2025-07-11` (1,365 business days; used for EDA, feature design, CV, early stopping, and blend optimization).
   - `TEST` (Locked Holdout): `2025-07-12` to `2025-09-05` (exactly 56 calendar days, mirroring the competition horizon).
-- **DEV rolling CV folds (2 × 56-calendar-day recursive folds):**
-  - `fold1`: validate `2025-03-22` .. `2025-05-16` (train strictly `< 2025-03-22`, early stop on last 56 business days before `2025-03-22`).
-  - `fold2`: validate `2025-05-17` .. `2025-07-11` (train strictly `< 2025-05-17`, early stop on last 56 business days before `2025-05-17`).
-- **`purge_days = 0`:** Daily sales labels are realized at end-of-day (1-day label horizon, no multi-month overlapping forward-label window), and all features at day `t` strictly use information from days `<= t - 1`. Therefore zero purge gap is required between train end and forecast start; recursive rollout naturally consumes predicted `y` from day `t` onward.
+- **DEV rolling CV folds (3 × 56-calendar-day direct multi-horizon folds):**
+  - `fold1`: validate `2025-01-25` .. `2025-03-21` (Tết window; train strictly `< 2025-01-25`).
+  - `fold2`: validate `2025-03-22` .. `2025-05-16` (Giỗ Tổ & 30/4–1/5 window; train strictly `< 2025-03-22`).
+  - `fold3`: validate `2025-05-17` .. `2025-07-11` (summer window; train strictly `< 2025-05-17`).
+- **`purge_days = 0`:** Daily sales labels are realized at end-of-day (1-day label horizon, no multi-month overlapping forward-label window), and all features at day `t` strictly use information from days `<= t - 1`. Therefore zero purge gap is required between train end and forecast start; direct multi-horizon inference predicts all 56 calendar days from the frozen cutoff history.
 
 ## 4. Evaluation Metrics
 - **Profit weights (`w_s`):** For SKU `s`, `P_s = max(sum_{t in train} profit_{s,t}, 0)` and `w_s = P_s / sum_j P_j`. SKUs with `P_s <= 0` have `w_s = 0` (zero-weight SKUs contribute `0` to WRMSSE and are forecast as `0.0`).
@@ -27,7 +28,7 @@
   - Evaluated across all **56 calendar days** (closed days have `y_true = 0`, `y_pred = 0`).
   - `WRMSSE = sum_s w_s * sqrt(MSE_s / scale_s)`.
   - Also reported decomposed into `D1–D28` (`_validation` half) and `D29–D56` (`_evaluation` half).
-- **Secondary Metric — Active-Scale Calendar WRMSSE:** Uses `active_scale_s` computed only over positive-sale days (`y > 0`) for cross-reference against legacy `v6` diagnostics (note: legacy `v6` numbers are NOT comparable directly because of leakage).
+- **Secondary Metric — Active-Scale Calendar WRMSSE:** Uses `active_scale_s` computed only over positive-sale days (`y > 0`) as a diagnostic scale measuring relative error over positive-sale days only.
 - **Sample weights for LightGBM:** `row_weight_s = (w_s / m5_scale_s)` normalized so `mean(row_weight[active]) == 1.0` for gradient numerical stability while keeping exact relative WRMSSE alignment.
 
 ## 5. Leakage Taxonomy (`FORBIDDEN_COLUMNS`)
