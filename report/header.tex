@@ -1,0 +1,21 @@
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{fancyhdr}
+\usepackage{float}
+\usepackage{graphicx}
+\usepackage{etoolbox}
+\definecolor{accent}{HTML}{1F4E79}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\color{gray}HUST Retail Demand Forecasting — Leak-Free 56-Day Pipeline}
+\fancyhead[R]{\small\color{gray}Protocol v2.1}
+\fancyfoot[C]{\small\color{gray}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\let\oldsection\section
+\renewcommand{\section}{\clearpage\oldsection}
+\floatplacement{figure}{H}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\AtBeginEnvironment{longtable}{\scriptsize\setlength{\tabcolsep}{3.5pt}\renewcommand{\arraystretch}{1.15}}

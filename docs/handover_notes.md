@@ -106,3 +106,22 @@
   - `protocol_sha256`: `3ef96e5b146c1400a07401c202c99077920240adebe3fb6d54abc9a93d0ee528`
   - `runtime`: `wall=606.3s`, `max_fold_peak_rss=2076.1 MB`
 - **Open Risks / User Sign-Off Needed:** **HARD STOP GATE 3** — awaiting explicit user approval to run **Phase 4** (`eval_test_once.py --evaluate-test` once) + **Full WOW Phase 5** (Business Impact VND simulation, Error Analysis, CI, remove legacy `eda*.ipynb`, `scripts/generate_submission.py`, Staff-grade `README.md`, and `report/report.pdf`).
+
+## Gate 4 — Single-Pass Locked Holdout Evaluation (2026-12-21)
+- **Single Holdout Commit:** `75ae685` (`outputs/tables/test_results.json`, `outputs/figures/holdout_forecast_diagnostics.png`), strictly after `frozen_protocol.json` (`8a500ad`, SHA-256 `3ef96e5b146c1400...`).
+- **Locked Window:** `2025-07-12 .. 2025-09-05` (`56` calendar days, `46` open days, `15,972` SKUs, includes National Day `2025-09-02`).
+- **Single-Pass Results (`champion_v21_ensemble`):**
+  - `m5_calendar_wrmsse`: `0.481120` (`d1-28=0.430680`, `d29-56=0.456902`, `active_scale=0.373132`)
+  - `calendar_rmse`: **`2.435943`** (best across all models & baselines!)
+  - `calendar_mae`: **`0.119083`** (best across all models & baselines!)
+  - Reference baselines (same VN-holiday rule): `moving_avg_28=0.473749` (`RMSE=2.5170`, `MAE=0.1224`, `d29-56=0.4582`), `ewma_015=0.475176`, `croston_sba=0.545552`, `seasonal_naive_7=0.621878`.
+  - **Honest Post-Holdout Finding:** Champion won on `RMSE` (`-3.2%`), `MAE` (`-2.7%`), and `D29–56` WRMSSE (`0.4569` vs `0.4582`), and beat `Croston-SBA` and `SeasonalNaive-7` decisively, while `baseline_moving_avg_28` edged overall `M5-WRMSSE` by `-0.0074` (`D1–28`). Diagnostics also show `-13.0%` aggregate under-forecast bias (`64,763` pred vs `74,413` actual units) — documented transparently in Limitations rather than refitting or tuning on TEST.
+- **Hygiene Check:** `check_holdout_hygiene.py --stage post-test` -> **`Summary: 6 PASS, 0 WARN, 0 ERROR`** (exit `0`).
+
+## Gate 5 — Reporting, Business Diagnostics, CI & Final Verification (2026-12-21)
+- **Completed Skills:** `show-me`, `present-analysis`, `pdf-writer`, `verification-before-completion`, `release-prep`
+- **Artifacts Written:** `src/business_diagnostics.py`, `outputs/tables/business_impact.csv`, `outputs/tables/segment_error_analysis.csv`, `outputs/figures/business_impact.png`, `scripts/generate_submission.py`, `scripts/run_all.sh`, `scripts/run_all.ps1`, `.github/workflows/ci.yml`, `tests/test_report_consistency.py`, `README.md`, `report/header.tex`, `report/report.md`, `report/report.pdf` (`11` pages, `1.17 MB`, embedded Unicode fonts `NotoSans` + `DejaVuSansMono`).
+- **Legacy Cleanup Complete:** Deleted `eda1.ipynb` and `edaa.ipynb` (in addition to `model.ipynb`, `model_v1.ipynb`, `model_v5_lgb_1.py`, `model_v6_lgb_1.py`).
+- **Submission Verified:** `outputs_dev/submission_v21.csv` (`31944x29`, `2025-09-06..2025-10-31`, `q50=0.0026`, `q90=0.0865`, `q99=1.3322`, `total_units=67,919.9`, all finite & `>= 0`).
+- **Visual Verification:** Inspected rendered pages 4, 7, 8, 9, and 10 via `pdftoppm` + `read_file`; zero clipped tables, overflow, or missing Vietnamese glyphs.
+- **Final Verification:** All `19/19` unit & consistency tests PASS; `check_holdout_hygiene.py --stage final` pending post-commit verification.
