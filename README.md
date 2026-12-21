@@ -15,21 +15,21 @@ The holdout evaluation was run once against the locked protocol (`outputs/tables
 
 ---
 
-## 1. Anti-Leakage Design & Tests
+## 1. Data Design & Tests
 
-| Area | Implementation | Test |
-|---|---|---|
-| Causal features | All 73 lag, rolling, EWMA, recency, expanding, and price-change (`UnitPrice_chg_7 = lag_1 - lag_8`) features use history `<= t - 1` | `test_same_day_perturbation_invariance` |
-| Excluded columns | Import-time `FORBIDDEN_COLUMNS` check blocks 16 same-day target, revenue, cost, margin, and error columns | `test_forbidden_columns_excluded` |
-| Train-only preprocessing | Reads raw `train.csv`; `CausalPricePreprocessor` fits on each training fold with forward-fill, train-median fallback, and train quantile caps (no `.bfill()`) | `test_test_corruption_invariance`, `test_no_bfill_leading_price_uses_train_median` |
-| Expanding priors & early stopping | Expanding SKU and Croston SBA statistics use `0 .. t - 1`; early stopping evaluates from a frozen historical origin | `test_truncation_lookahead_invariance`, `test_direct_eval_origin_ignores_es_history` |
-| Direct 2-block horizon | Separate D1–28 and D29–56 direct models with no recursive teacher-forcing and exact M5-WRMSSE `feval` | `test_direct_horizon_strict_causality` |
-| Isolated 2D NumPy ops | Vectorized `(S, T)` `float32` arrays prevent cross-SKU bleeding and match the Pandas reference | `test_numpy_vs_pandas_feature_parity`, `test_chunked_training_matrix_matches_batch_tensor` |
-| Reproducible repo state | Chunked matrices, subprocess-isolated CV folds (2,076.1 MB peak RSS), committed protocol lock, no raw CSVs in git | `test_repo_hygiene_no_root_notebooks_or_tracked_csvs` |
+| Area                              | Implementation                                                                                                                                                | Test                                                                                       |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| Causal features                   | All 73 lag, rolling, EWMA, recency, expanding, and price-change (`UnitPrice_chg_7 = lag_1 - lag_8`) features use history `<= t - 1`                           | `test_same_day_perturbation_invariance`                                                    |
+| Excluded columns                  | Import-time `FORBIDDEN_COLUMNS` check blocks 16 same-day target, revenue, cost, margin, and error columns                                                     | `test_forbidden_columns_excluded`                                                          |
+| Train-only preprocessing          | Reads raw `train.csv`; `CausalPricePreprocessor` fits on each training fold with forward-fill, train-median fallback, and train quantile caps (no `.bfill()`) | `test_test_corruption_invariance`, `test_no_bfill_leading_price_uses_train_median`         |
+| Expanding priors & early stopping | Expanding SKU and Croston SBA statistics use `0 .. t - 1`; early stopping evaluates from a frozen historical origin                                           | `test_truncation_lookahead_invariance`, `test_direct_eval_origin_ignores_es_history`       |
+| Direct 2-block horizon            | Separate D1–28 and D29–56 direct models with no recursive teacher-forcing and exact M5-WRMSSE `feval`                                                         | `test_direct_horizon_strict_causality`                                                     |
+| Isolated 2D NumPy ops             | Vectorized `(S, T)` `float32` arrays prevent cross-SKU bleeding and match the Pandas reference                                                                | `test_numpy_vs_pandas_feature_parity`, `test_chunked_training_matrix_matches_batch_tensor` |
+| Reproducible repo state           | Chunked matrices, subprocess-isolated CV folds (2,076.1 MB peak RSS), committed protocol lock, no raw CSVs in git                                             | `test_repo_hygiene_no_root_notebooks_or_tracked_csvs`                                      |
 
 ---
 
-## 2. Pipeline Architecture
+## 2. Project Architecture
 
 ```mermaid
 flowchart LR
@@ -55,19 +55,19 @@ flowchart LR
 
 Each fold spans 56 calendar days across Tết (Fold 1), Giỗ Tổ & 30/4–1/5 (Fold 2), and summer (Fold 3).
 
-| Model | 3-Fold Mean | Fold 1 (Tết) | Fold 2 (30/4) | Fold 3 (Hè) | D1–28 | D29–56 | Active-Scale |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **ensemble_slsqp_2block_anchors (v2.1)** | **0.4950** | **0.4804** | 0.4664 | **0.5383** | **0.4274** | **0.4818** | **0.3680** |
-| ensemble_slsqp_2block_ml | 0.4956 | 0.4808 | **0.4651** | 0.5411 | 0.4275 | 0.4826 | 0.3683 |
-| lgb_residual_l2 (residual on MA-28/EWMA) | 0.4978 | 0.4825 | 0.4713 | 0.5396 | 0.4308 | 0.4852 | 0.3697 |
-| xgb_tweedie_115 (XGBoost 3.2 hist) | 0.5014 | 0.4893 | 0.4679 | 0.5471 | 0.4337 | 0.4869 | 0.3743 |
-| lgb_extratrees_tweedie | 0.5016 | 0.4870 | 0.4747 | 0.5430 | 0.4325 | 0.4891 | 0.3738 |
-| lgb_tweedie_11 | 0.5028 | 0.4812 | 0.4834 | 0.5437 | 0.4337 | 0.4887 | 0.3751 |
-| lgb_tweedie_12 | 0.5036 | 0.4820 | 0.4831 | 0.5458 | 0.4366 | 0.4886 | 0.3762 |
-| baseline_ewma_015 (closed days = 0) | 0.5135 | 0.4921 | 0.5048 | 0.5435 | 0.4445 | 0.5026 | 0.3844 |
-| baseline_moving_avg_28 (closed days = 0) | 0.5143 | 0.5058 | 0.5053 | 0.5319 | 0.4547 | 0.4976 | 0.3877 |
-| baseline_croston_sba | 0.5678 | 0.5486 | 0.5534 | 0.6014 | 0.5089 | 0.5557 | 0.4124 |
-| baseline_seasonal_naive_7 | 0.6516 | 0.5579 | 0.6958 | 0.7010 | 0.5708 | 0.6536 | 0.4841 |
+| Model                                    | 3-Fold Mean | Fold 1 (Tết) | Fold 2 (30/4) | Fold 3 (Hè) |      D1–28 |     D29–56 | Active-Scale |
+| ---------------------------------------- | ----------: | -----------: | ------------: | ----------: | ---------: | ---------: | -----------: |
+| **ensemble_slsqp_2block_anchors (v2.1)** |  **0.4950** |   **0.4804** |        0.4664 |  **0.5383** | **0.4274** | **0.4818** |   **0.3680** |
+| ensemble_slsqp_2block_ml                 |      0.4956 |       0.4808 |    **0.4651** |      0.5411 |     0.4275 |     0.4826 |       0.3683 |
+| lgb_residual_l2 (residual on MA-28/EWMA) |      0.4978 |       0.4825 |        0.4713 |      0.5396 |     0.4308 |     0.4852 |       0.3697 |
+| xgb_tweedie_115 (XGBoost 3.2 hist)       |      0.5014 |       0.4893 |        0.4679 |      0.5471 |     0.4337 |     0.4869 |       0.3743 |
+| lgb_extratrees_tweedie                   |      0.5016 |       0.4870 |        0.4747 |      0.5430 |     0.4325 |     0.4891 |       0.3738 |
+| lgb_tweedie_11                           |      0.5028 |       0.4812 |        0.4834 |      0.5437 |     0.4337 |     0.4887 |       0.3751 |
+| lgb_tweedie_12                           |      0.5036 |       0.4820 |        0.4831 |      0.5458 |     0.4366 |     0.4886 |       0.3762 |
+| baseline_ewma_015 (closed days = 0)      |      0.5135 |       0.4921 |        0.5048 |      0.5435 |     0.4445 |     0.5026 |       0.3844 |
+| baseline_moving_avg_28 (closed days = 0) |      0.5143 |       0.5058 |        0.5053 |      0.5319 |     0.4547 |     0.4976 |       0.3877 |
+| baseline_croston_sba                     |      0.5678 |       0.5486 |        0.5534 |      0.6014 |     0.5089 |     0.5557 |       0.4124 |
+| baseline_seasonal_naive_7                |      0.6516 |       0.5579 |        0.6958 |      0.7010 |     0.5708 |     0.6536 |       0.4841 |
 
 On the shared F2+F3 DEV window: recursive LGB (0.5447), direct v1 (0.5081), direct v2 (0.5104, 3-fold 0.5018), direct v2.1 (0.5023, 3-fold 0.4950).
 
@@ -75,15 +75,13 @@ On the shared F2+F3 DEV window: recursive LGB (0.5447), direct v1 (0.5081), dire
 
 Unit prices and gross margins are taken from the last business day of DEV.
 
-| Model | M5-WRMSSE | D1–28 | D29–56 | RMSE | MAE | WAPE | Lost Margin (M VND) | Overstock Cap. (M VND) | Friction h=15% (M VND) |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **champion_v21_ensemble** | 0.4811 | 0.4307 | **0.4569** | **2.4359** | **0.1191** | **141.3%** | 4,690.8 | **13,351.2** | 6,693.5 |
-| baseline_moving_avg_28 | **0.4737** | **0.4164** | 0.4582 | 2.5170 | 0.1224 | 145.1% | 4,632.3 | 13,581.5 | **6,669.5** |
-| baseline_ewma_015 | 0.4752 | 0.4180 | 0.4612 | 2.5447 | 0.1259 | 149.1% | **4,573.0** | 14,771.3 | 6,788.6 |
-| baseline_croston_sba | 0.5456 | 0.5004 | 0.5257 | 2.6207 | 0.2078 | 245.5% | 4,611.9 | 38,514.4 | 10,389.0 |
-| baseline_seasonal_naive_7 | 0.6219 | 0.5890 | 0.5891 | 3.0044 | 0.1371 | 162.3% | 4,939.0 | 16,653.1 | 7,437.0 |
-
-For a future iteration (not tuned on this holdout), routing lumpy and Top-100 SKUs (61.7% of profit, 83.0% of volume) to the ensemble (0.2658 vs 0.2744 WRMSSE, Top-100 MAE 4.8346 vs 5.5637) and sparse intermittent SKUs (14.7% of volume) to MovingAvg-28 (0.1987 vs 0.2145) is a natural next step.
+| Model                     |  M5-WRMSSE |      D1–28 |     D29–56 |       RMSE |        MAE |       WAPE | Lost Margin (M VND) | Overstock Cap. (M VND) | Friction h=15% (M VND) |
+| ------------------------- | ---------: | ---------: | ---------: | ---------: | ---------: | ---------: | ------------------: | ---------------------: | ---------------------: |
+| **champion_v21_ensemble** |     0.4811 |     0.4307 | **0.4569** | **2.4359** | **0.1191** | **141.3%** |             4,690.8 |           **13,351.2** |                6,693.5 |
+| baseline_moving_avg_28    | **0.4737** | **0.4164** |     0.4582 |     2.5170 |     0.1224 |     145.1% |             4,632.3 |               13,581.5 |            **6,669.5** |
+| baseline_ewma_015         |     0.4752 |     0.4180 |     0.4612 |     2.5447 |     0.1259 |     149.1% |         **4,573.0** |               14,771.3 |                6,788.6 |
+| baseline_croston_sba      |     0.5456 |     0.5004 |     0.5257 |     2.6207 |     0.2078 |     245.5% |             4,611.9 |               38,514.4 |               10,389.0 |
+| baseline_seasonal_naive_7 |     0.6219 |     0.5890 |     0.5891 |     3.0044 |     0.1371 |     162.3% |             4,939.0 |               16,653.1 |                7,437.0 |
 
 ---
 
@@ -96,7 +94,7 @@ For a future iteration (not tuned on this holdout), routing lumpy and Top-100 SK
 
 ---
 
-## 5. Repository Layout
+## 5. Repository Architect Summarize
 
 ```text
 hust-hbaac/
@@ -129,18 +127,16 @@ hust-hbaac/
 
 ---
 
-## 6. Reproducing Results
-
-Place `train.csv` and `sample_submission.csv` at the repository root (both are listed in `.gitignore`).
+## 6. Reproduce method
 
 ```bash
 # 1. Install dependencies and run tests
 uv sync && .venv/bin/python -m unittest discover -s tests -v
 
-# 2. Run DEV EDA, scaling benchmark, and 3-fold 2-block CV (writes frozen_protocol.json)
+# 2. Run All
 ./scripts/run_all.sh
 
-# 3. Generate the 56-day submission CSV (outputs_dev/submission_v21.csv)
+# 3. Run results (outputs_dev/submission_v21.csv)
 .venv/bin/python -m scripts.generate_submission
 ```
 
